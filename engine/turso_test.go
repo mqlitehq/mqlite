@@ -1130,13 +1130,21 @@ func TestTursoConcurrent(t *testing.T) {
 
 	t.Logf("Turso concurrency OK in %s: dedup collapsed %d→1 under race; %d messages claimed exactly once by %d consumers",
 		time.Since(start).Round(time.Second), N, want, C)
-	if err := e.Close(); err != nil {
-		t.Fatalf("close Part 1/2 engine before Part 3: %v", err)
-	}
+}
 
-	// ── Part 3: concurrent distinct-ID topic fan-out with background maintenance
-	// ENABLED — the real-world contention pattern that previously exhausted
-	// SQLITE_BUSY retries on unserialized remote pools.
+// TestTursoConcurrentTopicFanout exercises concurrent distinct-ID regional
+// topic fan-out (3 topics x 3 subscriptions) with background maintenance
+// ENABLED against a real remote Turso/libSQL database — covering both cold
+// route resolution and warm pipelined SendOne + Receive + Complete rounds.
+func TestTursoConcurrentTopicFanout(t *testing.T) {
+	dsn := os.Getenv("MQLITE_TEST_DB")
+	if dsn == "" {
+		t.Skip("set MQLITE_TEST_DB (and MQLITE_TEST_DB_AUTH_TOKEN) to run the Turso integration test")
+	}
+	token := os.Getenv("MQLITE_TEST_DB_AUTH_TOKEN")
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+
 	ebg, err := Open(ctx, Options{DB: dsn, AuthToken: token})
 	if err != nil {
 		t.Fatalf("open remote with background enabled: %v", err)
@@ -1169,67 +1177,72 @@ func TestTursoConcurrent(t *testing.T) {
 		}
 	})
 
-	var fanWG sync.WaitGroup
-	fanErrs := make(chan error, len(subs))
-	for _, topic := range topics {
-		for _, region := range regions {
-			topic, region := topic, region
-			fanWG.Add(1)
+	for round := 0; round < 2; round++ {
+		roundStart := time.Now()
+		var fanWG sync.WaitGroup
+		fanErrs := make(chan error, len(subs))
+		for _, topic := range topics {
+			for _, region := range regions {
+				topic, region := topic, region
+				fanWG.Add(1)
+				go func() {
+					defer fanWG.Done()
+					id := fmt.Sprintf("msg-r%d-%s-%s", round, topic, region)
+					seq, err := ebg.SendOne(ctx, topic, OutMessage{
+						Body:      []byte(id),
+						MessageID: id,
+						Subject:   region,
+					})
+					if err != nil {
+						fanErrs <- fmt.Errorf("round %d send %s/%s: %w", round, topic, region, err)
+					} else if seq <= 0 {
+						fanErrs <- fmt.Errorf("round %d send %s/%s: seq=%d", round, topic, region, seq)
+					}
+				}()
+			}
+		}
+		fanWG.Wait()
+		sendElapsed := time.Since(roundStart)
+		close(fanErrs)
+		for err := range fanErrs {
+			t.Fatalf("concurrent topic send failed: %v", err)
+		}
+
+		var drainWG sync.WaitGroup
+		drainErrs := make(chan error, len(subs))
+		for _, sub := range subs {
+			sub := sub
+			drainWG.Add(1)
 			go func() {
-				defer fanWG.Done()
-				id := fmt.Sprintf("msg-%s-%s", topic, region)
-				seq, err := ebg.SendOne(ctx, topic, OutMessage{
-					Body:      []byte(id),
-					MessageID: id,
-					Subject:   region,
-				})
+				defer drainWG.Done()
+				msgs, err := ebg.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4})
 				if err != nil {
-					fanErrs <- fmt.Errorf("send %s/%s: %w", topic, region, err)
-				} else if seq <= 0 {
-					fanErrs <- fmt.Errorf("send %s/%s: seq=%d", topic, region, seq)
+					drainErrs <- fmt.Errorf("round %d receive %s: %w", round, sub, err)
+					return
+				}
+				if len(msgs) != 1 {
+					drainErrs <- fmt.Errorf("round %d receive %s: got %d messages, want 1", round, sub, len(msgs))
+					return
+				}
+				if err := ebg.Complete(ctx, sub, msgs[0].SeqNumber, msgs[0].LockToken); err != nil {
+					drainErrs <- fmt.Errorf("round %d complete %s: %w", round, sub, err)
+					return
 				}
 			}()
 		}
-	}
-	fanWG.Wait()
-	close(fanErrs)
-	for err := range fanErrs {
-		t.Fatalf("Part 3 concurrent topic send failed: %v", err)
-	}
-
-	var drainWG sync.WaitGroup
-	drainErrs := make(chan error, len(subs))
-	for _, sub := range subs {
-		sub := sub
-		drainWG.Add(1)
-		go func() {
-			defer drainWG.Done()
-			msgs, err := ebg.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4})
-			if err != nil {
-				drainErrs <- fmt.Errorf("receive %s: %w", sub, err)
-				return
-			}
-			if len(msgs) != 1 {
-				drainErrs <- fmt.Errorf("receive %s: got %d messages, want 1", sub, len(msgs))
-				return
-			}
-			if err := ebg.Complete(ctx, sub, msgs[0].SeqNumber, msgs[0].LockToken); err != nil {
-				drainErrs <- fmt.Errorf("complete %s: %w", sub, err)
-				return
-			}
-		}()
-	}
-	drainWG.Wait()
-	close(drainErrs)
-	for err := range drainErrs {
-		t.Fatalf("Part 3 concurrent drain failed: %v", err)
-	}
-	for _, sub := range subs {
-		if st, err := ebg.Stats(ctx, sub); err != nil || st.Total != 0 {
-			t.Fatalf("Part 3 %s not empty after drain: stats=%+v err=%v", sub, st, err)
+		drainWG.Wait()
+		close(drainErrs)
+		for err := range drainErrs {
+			t.Fatalf("concurrent drain failed: %v", err)
 		}
+		for _, sub := range subs {
+			if st, err := ebg.Stats(ctx, sub); err != nil || st.Total != 0 {
+				t.Fatalf("round %d %s not empty after drain: stats=%+v err=%v", round, sub, st, err)
+			}
+		}
+		t.Logf("Turso 9-way topic fan-out round %d OK: 9 concurrent sends=%s, total=%s",
+			round, sendElapsed.Round(time.Millisecond), time.Since(roundStart).Round(time.Millisecond))
 	}
-	t.Logf("Part 3 (9-way concurrent topic fan-out + background maintenance) OK")
 }
 
 // TestTursoBatchSettle exercises the batch settle path against a REAL remote libSQL DB, which is
