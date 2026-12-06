@@ -246,6 +246,7 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 		drain = gate.Done()
 	}
 	confirmedEmpty := false
+	wokeFromNotify := false
 
 	for {
 		// TryEnterClaim and Gate.Stop share one mutex. A true result is the
@@ -282,7 +283,8 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 		if wait > 0 {
 			ch, release = e.note.subscribe(queue)
 		}
-		msgs, err := e.claimRound(ctx, q, max, opts.Mode, opts.AttemptID)
+		msgs, err := e.claimRoundWithHint(ctx, q, max, opts.Mode, opts.AttemptID, wokeFromNotify)
+		wokeFromNotify = false
 		if err != nil || len(msgs) > 0 || wait == 0 {
 			release()
 			return msgs, err
@@ -310,6 +312,7 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 		select {
 		case <-ch:
 			timer.Stop()
+			wokeFromNotify = true
 		case <-timer.C:
 		case <-drain:
 			timer.Stop()
@@ -340,6 +343,139 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 		}
 		release()
 	}
+}
+
+// remoteProbeQueueActive checks queue liveness and whether up to 2 claimable
+// active messages exist using the remote read pool, keeping empty Receive polls
+// off the single-writer admission queue.
+func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue string) (int, error) {
+	var state string
+	var expiresAt int64
+	var activeCount int
+	var found bool
+	var probeNow int64
+	err := e.db.queryFresh(ctx, `
+		SELECT q.lifecycle_state, q.expires_at,
+		       (SELECT COUNT(*) FROM (
+		          SELECT 1 FROM messages m
+		           WHERE m.queue=q.name AND m.state='active'
+		             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
+		           LIMIT 2))
+		  FROM queues q
+		 WHERE q.name=?`,
+		func() []any {
+			found = false
+			activeCount = 0
+			probeNow = e.now()
+			return []any{probeNow, probeNow, queue}
+		},
+		func(rows *sql.Rows) error {
+			if rows.Next() {
+				found = true
+				return rows.Scan(&state, &expiresAt, &activeCount)
+			}
+			return rows.Err()
+		})
+	if err != nil {
+		return 0, err
+	}
+	if !found || state != "active" || (expiresAt > 0 && expiresAt <= probeNow) {
+		e.invalidateLifecycle(queue)
+		return 0, ErrQueueNotFound
+	}
+	return activeCount, nil
+}
+
+// claimOneFastRemote executes the single fenced UPDATE ... RETURNING statement
+// via queryFreshWrite (1 HTTP RTT instead of BEGIN + UPDATE + COMMIT). A nil
+// message result without error indicates a race, empty/blocked head, or drifted
+// queue configuration and falls back to the transactional claimUpTo path.
+func (e *Engine) claimOneFastRemote(ctx context.Context, q queueRow) (*Message, error) {
+	epoch := e.observationEpoch()
+	var claimed *Message
+	var attemptToken string
+	query := firstClaimSQLFor(q.ordering, false, true)
+	err := e.db.queryFreshWrite(ctx, query, func() []any {
+		claimed = nil
+		attemptToken = randToken()
+		now := e.now()
+		return []any{
+			queueLockUntil(q, now), attemptToken,
+			q.name, now, q.lockDurationMs, string(q.ordering), q.expiresAtMs,
+			now, now,
+		}
+	}, func(rows *sql.Rows) error {
+		if !rows.Next() {
+			return rows.Err()
+		}
+		var (
+			m                                                          Message
+			groupID, messageID, correlationID, replyTo, subject, ctype sql.NullString
+			props                                                      sql.NullString
+		)
+		if err := rows.Scan(
+			&m.SeqNumber, &m.Body, &m.DeliveryCount, &groupID, &messageID,
+			&correlationID, &replyTo, &subject, &ctype, &props, &m.EnqueuedAtMs, &m.LockedUntilMs); err != nil {
+			return err
+		}
+		m.LockToken = attemptToken
+		m.GroupID = groupID.String
+		m.MessageID = messageID.String
+		m.CorrelationID = correlationID.String
+		m.ReplyTo = replyTo.String
+		m.Subject = subject.String
+		m.ContentType = ctype.String
+		m.Properties = parseProps(props)
+		claimed = &m
+		return rows.Err()
+	})
+	if err != nil || claimed == nil {
+		return nil, err
+	}
+	e.recordMessage(q.name, "delivered", 1, epoch)
+	if claimed.DeliveryCount > 1 {
+		e.recordMessage(q.name, "redelivered", 1, epoch)
+	}
+	return claimed, nil
+}
+
+func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string, wokeFromNotify bool) ([]*Message, error) {
+	if !e.db.isRemoteHTTP() || attemptID != "" {
+		return e.claimRound(ctx, q, max, mode, attemptID)
+	}
+	if wokeFromNotify && max == 1 && mode == PeekLock {
+		m, err := e.claimOneFastRemote(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		if m != nil {
+			return []*Message{m}, nil
+		}
+		// Another consumer may have won the notified message, or queue metadata
+		// drifted. Probe on the read pool before opening a write transaction.
+		activeCount, err := e.remoteProbeQueueActive(ctx, q.name)
+		if err != nil || activeCount == 0 {
+			return nil, err
+		}
+		return e.claimUpTo(ctx, q, max, mode)
+	}
+	activeCount, err := e.remoteProbeQueueActive(ctx, q.name)
+	if err != nil {
+		return nil, err
+	}
+	if activeCount == 0 {
+		return nil, nil
+	}
+	if mode == PeekLock && (max == 1 || activeCount == 1) {
+		m, err := e.claimOneFastRemote(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		if m != nil {
+			return []*Message{m}, nil
+		}
+	}
+	return e.claimUpTo(ctx, q, max, mode)
 }
 
 // claimUpTo claims up to max messages in a SINGLE transaction — one commit for the whole

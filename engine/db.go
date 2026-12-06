@@ -159,6 +159,10 @@ func isHTTPHranaDSN(dsn string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(dsn)), "libsql://")
 }
 
+func (d *db) isRemoteHTTP() bool {
+	return d.remote && isHTTPHranaDSN(d.dsn)
+}
+
 func openDB(ctx context.Context, dsn, token, sync string) (*db, error) {
 	if err := validateSync(sync); err != nil {
 		return nil, err
