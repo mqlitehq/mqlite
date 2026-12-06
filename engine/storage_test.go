@@ -7094,3 +7094,296 @@ func TestRemoteConcurrentTopicFanoutUnderRealisticRTT(t *testing.T) {
 		t.Fatalf("integrity_check=%q err=%v", integrity, err)
 	}
 }
+
+func TestRemoteDirectSendBatchEdgeCases(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// GroupFIFO queue: batch missing GroupID returns ErrGroupRequired.
+	if err := e.CreateQueue(ctx, "grp-batch", QueueConfig{Ordering: OrderGroupFIFO}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Send(ctx, "grp-batch",
+		OutMessage{Body: []byte("a"), GroupID: "g1"},
+		OutMessage{Body: []byte("b")},
+	); !errors.Is(err, ErrGroupRequired) {
+		t.Fatalf("missing group in batch err=%v, want ErrGroupRequired", err)
+	}
+
+	// Overflowing TTLMs in direct batch returns ErrInvalidArgument.
+	if err := e.CreateQueue(ctx, "dedup-batch", QueueConfig{DedupWindowMs: 60_000}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Send(ctx, "dedup-batch",
+		OutMessage{Body: []byte("ok"), MessageID: "m1"},
+		OutMessage{Body: []byte("overflow"), MessageID: "m2", TTLMs: (1 << 63) - 1},
+	); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("overflow TTL batch err=%v, want ErrInvalidArgument", err)
+	}
+
+	// Invalid UTF-8 MessageID disables batching cleanly and still succeeds via fallback.
+	seqs, err := e.Send(ctx, "dedup-batch",
+		OutMessage{Body: []byte("u1"), MessageID: "bad-\xff-1"},
+		OutMessage{Body: []byte("u2"), MessageID: "bad-\xff-2"},
+	)
+	if err != nil || len(seqs) != 2 || seqs[0] <= 0 || seqs[1] <= 0 {
+		t.Fatalf("invalid UTF-8 fallback Send seqs=%v err=%v", seqs, err)
+	}
+
+	// Content-addressed dedup (empty MessageID) + explicit MessageID + replay + conflict.
+	first, err := e.Send(ctx, "dedup-batch",
+		OutMessage{Body: []byte("content-hash-body")},
+		OutMessage{Body: []byte("content-hash-body")},
+		OutMessage{Body: []byte("explicit-v1"), MessageID: "exp-1"},
+	)
+	if err != nil || len(first) != 3 || first[0] <= 0 || first[1] != first[0] || first[2] <= 0 {
+		t.Fatalf("first dedup batch seqs=%v err=%v", first, err)
+	}
+	// Second batch hits committed dedup rows: replay + conflict (seq=0) + new message.
+	second, err := e.Send(ctx, "dedup-batch",
+		OutMessage{Body: []byte("explicit-v1"), MessageID: "exp-1"},
+		OutMessage{Body: []byte("explicit-v2-conflict"), MessageID: "exp-1"},
+		OutMessage{Body: []byte("brand-new"), MessageID: "exp-2"},
+	)
+	if err != nil || len(second) != 3 || second[0] != first[2] || second[1] != 0 || second[2] <= 0 {
+		t.Fatalf("conflict batch seqs=%v err=%v, want [%d 0 >0]", second, err, first[2])
+	}
+	replay, err := e.Send(ctx, "dedup-batch",
+		OutMessage{Body: []byte("explicit-v1"), MessageID: "exp-1"},
+		OutMessage{Body: []byte("brand-new"), MessageID: "exp-2"},
+	)
+	if err != nil || len(replay) != 2 || replay[0] != first[2] || replay[1] != second[2] {
+		t.Fatalf("replay batch seqs=%v err=%v", replay, err)
+	}
+
+	// Oversized single message (> remoteSendChunkBytes) forces chunk split + rawInsert path,
+	// and ScheduleBatch exercises StateScheduled batch accounting.
+	if err := e.CreateQueue(ctx, "chunk-batch", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	bigBody := bytes.Repeat([]byte("x"), remoteSendChunkBytes)
+	bigSeqs, err := e.Send(ctx, "chunk-batch",
+		OutMessage{Body: bigBody, MessageID: "big-1"},
+		OutMessage{Body: []byte("small-1"), MessageID: "small-1"},
+		OutMessage{Body: []byte("small-2"), MessageID: "small-2"},
+	)
+	if err != nil || len(bigSeqs) != 3 || bigSeqs[0] <= 0 || bigSeqs[1] <= 0 || bigSeqs[2] <= 0 {
+		t.Fatalf("chunked batch Send seqs=%v err=%v", bigSeqs, err)
+	}
+	schedAt := time.Now().UnixMilli() + 60_000
+	schedSeqs, err := e.ScheduleBatch(ctx, "chunk-batch", []OutMessage{
+		{Body: []byte("s1"), MessageID: "s1"},
+		{Body: []byte("s2"), MessageID: "s2"},
+	}, schedAt)
+	if err != nil || len(schedSeqs) != 2 || schedSeqs[0] <= 0 || schedSeqs[1] <= 0 {
+		t.Fatalf("ScheduleBatch seqs=%v err=%v", schedSeqs, err)
+	}
+
+	// Direct unit coverage for boundedJSONTextBytes, prepareDirectSend cancellation, and scanInsertSets.
+	if got := boundedJSONTextBytes(strings.Repeat("a", remoteSendChunkBytes/6+1)); got <= remoteSendChunkBytes {
+		t.Fatalf("boundedJSONTextBytes did not saturate: %d", got)
+	}
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, err := prepareDirectSend(canceledCtx, queueRow{name: "chunk-batch"}, []OutMessage{{Body: []byte("x")}}, 0, StateActive, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("prepareDirectSend canceled err=%v, want context.Canceled", err)
+	}
+	// Exercise scanInsertSets error paths against fake Hrana multi-statement query.
+	checkScanErr := func(name, query string, n int) {
+		t.Helper()
+		rows, err := e.db.sql.QueryContext(ctx, query)
+		if err != nil {
+			t.Fatalf("%s query failed: %v", name, err)
+		}
+		defer rows.Close()
+		if err := scanInsertSets(rows, make([]int64, n)); err == nil {
+			t.Fatalf("%s: expected scanInsertSets error, got nil", name)
+		}
+	}
+	checkScanErr("missing-set", "SELECT 1", 2)
+	checkScanErr("no-row", "SELECT 1 WHERE 0", 1)
+	checkScanErr("non-positive-seq", "SELECT 0", 1)
+	checkScanErr("extra-set", "SELECT 1; SELECT 2", 1)
+}
+
+func TestRemoteRenewCoalescingAndWriterEdgeCases(t *testing.T) {
+	// renewalMergeSize bounds.
+	if _, ok := renewalMergeSize(strings.Repeat("q", maxRenewalMergeBytes/6+1), nil); ok {
+		t.Fatal("oversized queue name should not be eligible for renewal merge")
+	}
+	if _, ok := renewalMergeSize("q", []SettleItem{{LockToken: strings.Repeat("t", maxRenewalMergeBytes/6+1)}}); ok {
+		t.Fatal("oversized lock token should not be eligible for renewal merge")
+	}
+
+	// remoteWriter acquire/await cancel and close paths.
+	var rw remoteWriter
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := rw.acquire(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled acquire err=%v, want context.Canceled", err)
+	}
+	rel, err := rw.acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := rw.acquire(waitCtx)
+		waitErr <- err
+	}()
+	closeErr := make(chan error, 1)
+	go func() {
+		_, err := rw.acquire(context.Background())
+		closeErr <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rw.mu.Lock()
+		n := rw.waiters
+		rw.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 2 waiters, got %d", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelWait()
+	if err := <-waitErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter err=%v, want context.Canceled", err)
+	}
+	rw.close()
+	if err := <-closeErr; !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed waiter err=%v, want ErrClosed", err)
+	}
+	rel()
+	if _, err := rw.acquire(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("acquire after close err=%v, want ErrClosed", err)
+	}
+
+	// Real Hrana fixture: renewal coalescing overflow (> maxPendingRenewalGroups),
+	// canceled queued member cancelling its group, and pre-canceled / closing guards.
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	queues := []string{"rc1", "rc2", "rc3"}
+	tokens := make(map[string]SettleItem, len(queues))
+	for _, q := range queues {
+		if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 30_000}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte(q)}); err != nil {
+			t.Fatal(err)
+		}
+		msgs, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 1})
+		if err != nil || len(msgs) != 1 {
+			t.Fatalf("receive %s msgs=%d err=%v", q, len(msgs), err)
+		}
+		tokens[q] = SettleItem{SeqNumber: msgs[0].SeqNumber, LockToken: msgs[0].LockToken}
+	}
+
+	// Pre-canceled coalesceRenewals returns ctx.Err(), handled=false.
+	qRow := queueRow{name: "rc1", lockDurationMs: 30_000}
+	if _, err, handled := e.coalesceRenewals(canceledCtx, "rc1", qRow, []SettleItem{tokens["rc1"]}); handled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled coalesceRenewals handled=%v err=%v", handled, err)
+	}
+
+	// Hold the writer permit so 3 distinct queues queue concurrently:
+	// rc1 and rc2 form the 2 pending renewal groups; rc3 exceeds maxPendingRenewalGroups
+	// and falls back cleanly; canceling rc1's caller cancels its abandoned group.
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("rc1", OutMessage{Body: []byte("hold")}); err != nil {
+				return err
+			}
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+
+	rc1Ctx, cancelRC1 := context.WithCancel(ctx)
+	rc1Err := make(chan error, 1)
+	rc2Err := make(chan error, 1)
+	rc3Err := make(chan error, 1)
+	go func() {
+		_, err := e.RenewBatch(rc1Ctx, "rc1", []SettleItem{tokens["rc1"]})
+		rc1Err <- err
+	}()
+	go func() {
+		res, err := e.RenewBatch(ctx, "rc2", []SettleItem{tokens["rc2"]})
+		if err == nil && (len(res) != 1 || !res[0].Ok) {
+			err = fmt.Errorf("rc2 renew failed: %+v", res)
+		}
+		rc2Err <- err
+	}()
+	// Wait until 2 renewal groups exist, then launch rc3 to hit maxPendingRenewalGroups fallback.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		groups := e.db.writer.renewGroups
+		e.db.writer.mu.Unlock()
+		if groups == maxPendingRenewalGroups {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("expected %d pending renewal groups, got %d", maxPendingRenewalGroups, groups)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		res, err := e.RenewBatch(ctx, "rc3", []SettleItem{tokens["rc3"]})
+		if err == nil && (len(res) != 1 || !res[0].Ok) {
+			err = fmt.Errorf("rc3 renew failed: %+v", res)
+		}
+		rc3Err <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		waiters := e.db.writer.waiters
+		e.db.writer.mu.Unlock()
+		if waiters >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("expected >=3 waiters, got %d", waiters)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelRC1()
+	if err := <-rc1Err; !errors.Is(err, context.Canceled) {
+		close(release)
+		t.Fatalf("canceled queued RenewBatch err=%v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatalf("holder failed: %v", err)
+	}
+	if err := <-rc2Err; err != nil {
+		t.Fatalf("rc2 RenewBatch failed: %v", err)
+	}
+	if err := <-rc3Err; err != nil {
+		t.Fatalf("rc3 fallback RenewBatch failed: %v", err)
+	}
+
+	// Closing DB guard in coalesceRenewals returns handled=false cleanly.
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err, handled := e.coalesceRenewals(ctx, "rc1", qRow, []SettleItem{tokens["rc1"]}); handled || err != nil {
+		t.Fatalf("closing coalesceRenewals handled=%v err=%v", handled, err)
+	}
+}
