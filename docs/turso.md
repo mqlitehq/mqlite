@@ -63,7 +63,41 @@ database. What differs between storage modes is the connection pool:
 
 A small remote pool is safe within that one MQLite process because the Turso
 primary serializes writes across its connections; this does not make two brokers
-or embedded `Engine` instances safe. On `libsql://`, a lease is one ordinary
+or embedded `Engine` instances safe. Inside one remote `Engine`, mutations are
+admitted through a four-tier bounded single-writer FIFO (`renew > urgent >
+normal > background`, default waiter cap `1024`) so concurrent callers do not
+collide with each other on `SQLITE_BUSY` across HTTP round trips while ordinary
+read snapshots (`Peek`, `Stats`, `Observe`, `ListSubscriptionsWithOptions`, and
+read-only empty-queue/maintenance probes) stay off the write queue on the
+remaining pool connections. Over `libsql://` (HTTP Hrana):
+
+- **Idle maintenance and empty `Receive` polls** (including managed `Receiver`
+  polls with `AttemptID`) run an indexed read-only `EXISTS` probe first and
+  acquire no write permit when nothing is due or claimable.
+- **Single-operation 1-RTT fast paths** execute fenced single-statement
+  `INSERT ... SELECT ... RETURNING` for direct-queue and topic `SendOne` /
+  `Schedule` (covering single- and multi-subscription fan-out up to `32` active
+  subscriptions with non-time-dependent filters, per-subscription TTL ceilings,
+  and ordering modes), 1-RTT read-only roster fences for 0-match filtered topic
+  publishes (zero write permits), per-address singleflight read-pool route
+  warm-up for cold bursts, 1-RTT transactional Hrana batches for single-target
+  `dedup_window_ms > 0` sends and `Complete`, and 1-RTT fenced
+  `UPDATE ... RETURNING` for single-message `PeekLock` claims; any cached
+  metadata or roster drift returns zero rows and falls back cleanly to `inTx`.
+- **Pending write-group coalescing** merges compatible queued `RenewBatch` calls
+  and queued fenced `SendOne` / `Schedule` calls — including direct queues,
+  single/multi-subscription topic fan-out, and dedup-enabled sends — as
+  independent `execute` or transactional `batch` operations plus inline `close`
+  in one `/v2/pipeline` POST, with zero delay when the writer is idle and
+  per-caller error, dedup-conflict, and cancellation isolation. Within the
+  bounded pipeline window, remote send latency and write round trips stay
+  sub-linear with concurrency rather than scaling as `O(N * RTT)`.
+- **Backpressure and confirmed pre-COMMIT contention** surface as
+  `ErrUnavailable` (HTTP `503 unavailable` with `Retry-After: 1`), distinct from
+  `ErrOutcomeUnknown` (HTTP `503 outcome_unknown` when a write may have
+  committed).
+
+On `libsql://`, a lease is one ordinary
 operation or one complete transaction. Returning the lease discards its logical
 Hrana connection before it can enter an idle slot or be handed directly to a
 waiting caller; this does **not** tear down the shared HTTP transport or its
@@ -237,8 +271,10 @@ read-your-writes semantics, the Go 1.21 floor and every supported release target
 ## Validation status
 
 ```
-hermetic (always, in CI)   engine/storage_test.go    conn-error retry classifier
-live  (creds-gated, nightly) engine/turso_test.go     full lifecycle vs real Turso
+hermetic (always, in CI)     engine/storage_test.go    conn-error retry classifier,
+                                                       sub-linear concurrency scaling,
+                                                       local-vs-HTTP-Hrana semantic parity
+live  (creds-gated, nightly) engine/turso_test.go      full lifecycle & multi-sub fan-out vs real Turso
 ```
 
 Run the live suite only against a dedicated, disposable test database. `TestMain`
