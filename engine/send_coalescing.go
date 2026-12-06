@@ -102,7 +102,7 @@ func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (i
 	}
 	if err := ctx.Err(); err != nil {
 		d.closeMu.Unlock()
-		return 0, sendCoalesceSkipped, nil // direct path records cancellation cleanly
+		return 0, sendCoalesceSkipped, err // direct path records cancellation cleanly
 	}
 	w := &d.writer
 	w.mu.Lock()
