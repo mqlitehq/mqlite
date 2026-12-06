@@ -6510,3 +6510,587 @@ func TestMessageIntegrity(t *testing.T) {
 		"total receives=%d (%.1f%% redelivered by at-least-once)",
 		n, n, rcv, float64(rcv-int64(n))/float64(n)*100)
 }
+
+// ─── remote write admission, batching & renewal coalescing ────────────────────
+
+func TestRemoteWriterFourTierPriorityAndFairness(t *testing.T) {
+	var w remoteWriter
+	ctx := context.Background()
+
+	// Hold the initial permit so all four priority tiers queue cleanly.
+	releaseHolder, err := w.acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire holder: %v", err)
+	}
+
+	type grant struct {
+		tier string
+		seq  int
+	}
+	order := make(chan grant, 64)
+	startWaiter := func(tier string, seq int, wctx context.Context) {
+		go func() {
+			rel, err := w.acquire(wctx)
+			if err != nil {
+				t.Errorf("%s-%d acquire failed: %v", tier, seq, err)
+				return
+			}
+			order <- grant{tier: tier, seq: seq}
+			rel()
+		}()
+	}
+
+	bgCtx := context.WithValue(ctx, maintenanceContextKey{}, &maintenanceAttempt{task: "test"})
+	urgentCtx := leaseWriteContext(ctx)
+	renewCtx := renewWriteContext(ctx)
+
+	// Enqueue background first, then normal, then urgent, then renew — more than
+	// each tier's burst cap so every tier's priority and anti-starvation cap run.
+	for i := 0; i < 2; i++ {
+		startWaiter("bg", i, bgCtx)
+	}
+	for i := 0; i < maxNormalWriteBurst+2; i++ {
+		startWaiter("normal", i, ctx)
+	}
+	for i := 0; i < maxLeaseWriteBurst+1; i++ {
+		startWaiter("urgent", i, urgentCtx)
+	}
+	for i := 0; i < maxLeaseWriteBurst+1; i++ {
+		startWaiter("renew", i, renewCtx)
+	}
+
+	wantTotal := 2 + (maxNormalWriteBurst + 2) + (maxLeaseWriteBurst + 1) + (maxLeaseWriteBurst + 1)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		w.mu.Lock()
+		queued := w.waiters
+		w.mu.Unlock()
+		if queued == wantTotal {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued waiters=%d, want %d", queued, wantTotal)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	releaseHolder()
+
+	got := make([]grant, 0, wantTotal)
+	for len(got) < wantTotal {
+		select {
+		case g := <-order:
+			got = append(got, g)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("received only %d/%d grants", len(got), wantTotal)
+		}
+	}
+
+	// First maxLeaseWriteBurst grants must be renew (bounded burst), followed by
+	// an urgent grant (renew did not starve urgent).
+	for i := 0; i < maxLeaseWriteBurst; i++ {
+		if got[i].tier != "renew" {
+			t.Fatalf("grant[%d]=%+v, want renew within burst", i, got[i])
+		}
+	}
+	if got[maxLeaseWriteBurst].tier != "urgent" {
+		t.Fatalf("grant[%d]=%+v, want urgent after renew burst cap", maxLeaseWriteBurst, got[maxLeaseWriteBurst])
+	}
+
+	// Every tier must have completed, and waiter accounting must return to 0.
+	counts := map[string]int{}
+	for _, g := range got {
+		counts[g.tier]++
+	}
+	if counts["renew"] != maxLeaseWriteBurst+1 || counts["urgent"] != maxLeaseWriteBurst+1 ||
+		counts["normal"] != maxNormalWriteBurst+2 || counts["bg"] != 2 {
+		t.Fatalf("unexpected tier counts: %+v", counts)
+	}
+	w.mu.Lock()
+	remaining := w.waiters
+	held := w.held
+	w.mu.Unlock()
+	if remaining != 0 || held {
+		t.Fatalf("writer state after drain: waiters=%d held=%v", remaining, held)
+	}
+}
+
+func TestRemoteWriterBoundedQueueRejectsOverflow(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := e.CreateQueue(ctx, "q", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	e.db.writer.mu.Lock()
+	e.db.writer.maxWaiters = 2
+	e.db.writer.mu.Unlock()
+
+	// Hold the writer permit directly inside a real transaction.
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("q", OutMessage{Body: []byte("holder"), MessageID: "h"}); err != nil {
+				return err
+			}
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+
+	// Queue exactly 2 waiters to fill the bounded admission queue.
+	w1Ctx, cancelW1 := context.WithCancel(ctx)
+	defer cancelW1()
+	w1Done := make(chan error, 1)
+	w2Done := make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(w1Ctx, "q", OutMessage{Body: []byte("w1"), MessageID: "w1"})
+		w1Done <- err
+	}()
+	go func() {
+		_, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("w2"), MessageID: "w2"})
+		w2Done <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := e.db.writer.waiters
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("expected 2 queued waiters, got %d", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Third concurrent writer must fail fast with ErrUnavailable and zero SQL.
+	before := f.snapshot()
+	seq, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("overflow"), MessageID: "w3"})
+	after := f.snapshot()
+	if seq != 0 || !errors.Is(err, ErrUnavailable) {
+		close(release)
+		t.Fatalf("overflow SendOne seq=%d err=%v, want ErrUnavailable", seq, err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		close(release)
+		t.Fatalf("overflow rejection must not be ErrOutcomeUnknown: %v", err)
+	}
+	if after.Requests != before.Requests {
+		close(release)
+		t.Fatalf("overflow rejection issued %d remote requests, want 0", after.Requests-before.Requests)
+	}
+
+	// Cancel w1 while queued: waiter count drops to 1 and w1 leaves zero effects.
+	cancelW1()
+	if err := <-w1Done; !errors.Is(err, context.Canceled) {
+		close(release)
+		t.Fatalf("canceled queued waiter err=%v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-w2Done; err != nil {
+		t.Fatalf("remaining queued waiter w2 failed: %v", err)
+	}
+
+	// Waiter accounting must be 0 and only holder + w2 should exist in the queue.
+	e.db.writer.mu.Lock()
+	left := e.db.writer.waiters
+	e.db.writer.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("waiters after drain=%d, want 0", left)
+	}
+	msgs, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 10})
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("received %d messages (err=%v), want 2 (holder + w2)", len(msgs), err)
+	}
+}
+
+func TestRemoteReadSnapshotsRemainAvailableDuringWrite(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := e.CreateQueue(ctx, "q", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Subscribe(ctx, "topic", "sub", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("committed")}); err != nil {
+		t.Fatal(err)
+	}
+	inserted, unblock := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
+	defer release()
+	f.mu.Lock()
+	f.insertHook = func() { once.Do(func() { close(inserted); <-unblock }) }
+	f.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("uncommitted")})
+		done <- err
+	}()
+	select {
+	case <-inserted:
+	case <-ctx.Done():
+		t.Fatal("write did not reach message insert")
+	}
+
+	readCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer stop()
+	rows, err := e.Peek(readCtx, "q", PeekOptions{})
+	if err != nil || len(rows) != 1 || string(rows[0].Body) != "committed" {
+		t.Fatalf("Peek during held write: rows=%d err=%v", len(rows), err)
+	}
+	page, err := e.ListSubscriptionsWithOptions(readCtx, ListSubscriptionsOptions{})
+	if err != nil || page.Total != 1 || len(page.Subscriptions) != 1 || page.Subscriptions[0].Name != "sub" {
+		t.Fatalf("ListSubscriptions during held write: page=%+v err=%v", page, err)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("write completed before release: %v", err)
+	default:
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoteBackoffJitterBounded(t *testing.T) {
+	if got := remoteBackoffDelay(0); got != 0 {
+		t.Fatalf("attempt 0 delay=%v, want 0", got)
+	}
+	for attempt := 1; attempt <= 6; attempt++ {
+		wantMax := remoteBackoffBase << (attempt - 1)
+		if wantMax > remoteBackoffCap {
+			wantMax = remoteBackoffCap
+		}
+		wantMin := wantMax / 2
+		for i := 0; i < 32; i++ {
+			got := remoteBackoffDelay(attempt)
+			if got < wantMin || got > wantMax {
+				t.Fatalf("attempt %d delay=%v outside [%v, %v]", attempt, got, wantMin, wantMax)
+			}
+		}
+	}
+}
+
+func TestRemoteDirectSendBatchSemantics(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := e.CreateQueue(ctx, "q", QueueConfig{DedupWindowMs: (10 * time.Minute).Milliseconds()}); err != nil {
+		t.Fatal(err)
+	}
+	before := f.snapshot()
+	msgs := []OutMessage{
+		{Body: []byte("a"), MessageID: "m1"},
+		{Body: []byte("b"), MessageID: "m2"},
+		{Body: []byte("a"), MessageID: "m1"},         // intra-batch duplicate -> same seq as m1
+		{Body: []byte("different"), MessageID: "m2"}, // intra-batch conflict -> seq 0
+		{Body: []byte("c"), MessageID: "m3"},
+	}
+	seqs, err := e.Send(ctx, "q", msgs...)
+	if err != nil {
+		t.Fatalf("batch Send failed: %v", err)
+	}
+	after := f.snapshot()
+	if len(seqs) != 5 {
+		t.Fatalf("seqs=%v, want 5 entries", seqs)
+	}
+	if seqs[0] <= 0 || seqs[1] <= 0 || seqs[2] != seqs[0] || seqs[3] != 0 || seqs[4] <= 0 {
+		t.Fatalf("unexpected dedup/conflict batch seqs=%v", seqs)
+	}
+	// Legacy unbatched path would take 3*5+3=18 HTTP requests; batched path stays well below that.
+	if reqs := after.Requests - before.Requests; reqs > 8 {
+		t.Fatalf("batched direct send took %d HTTP requests, want <=8", reqs)
+	}
+	stats, err := e.Stats(ctx, "q")
+	if err != nil || stats.Active != 3 {
+		t.Fatalf("stats=%+v err=%v, want 3 active messages", stats, err)
+	}
+}
+
+func TestRemoteRenewBatchCoalescing(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 30_000}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := e.SendOne(ctx, "q", OutMessage{Body: []byte(fmt.Sprintf("m%d", i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimed, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 4})
+	if err != nil || len(claimed) != 4 {
+		t.Fatalf("receive: got %d err=%v", len(claimed), err)
+	}
+
+	// Block the writer so all 4 RenewBatch calls arrive while waiting and coalesce.
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("q", OutMessage{Body: []byte("block")}); err != nil {
+				return err
+			}
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+
+	before := f.snapshot()
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	results := make([][]SettleResult, 4)
+	for i := 0; i < 4; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = e.RenewBatch(ctx, "q", []SettleItem{{
+				SeqNumber: claimed[i].SeqNumber, LockToken: claimed[i].LockToken,
+			}})
+		}()
+	}
+
+	// Wait until all 4 callers have joined one renewalGroup.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		members := 0
+		if tail := e.db.writer.renew.Back(); tail != nil {
+			if g := tail.Value.(*remoteWriteWaiter).renewal; g != nil {
+				members = len(g.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if members == 4 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("expected 4 coalesced renewal members, got %d", members)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	after := f.snapshot()
+
+	for i := 0; i < 4; i++ {
+		if errs[i] != nil || len(results[i]) != 1 || !results[i][0].Ok {
+			t.Fatalf("renew[%d]: res=%+v err=%v", i, results[i], errs[i])
+		}
+	}
+	// Holder COMMIT (1) + 1 coalesced RenewBatch statement (1) = 2 SQL statements after holding.
+	if stmts := after.Statements - before.Statements; stmts > 2 {
+		t.Fatalf("expected coalesced renewals to run 1 SQL statement (+1 holder COMMIT), got %d statements", stmts)
+	}
+}
+
+func TestRemoteHeldWriterQueuesInsteadOfBusyExhaustion(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	if err := e.CreateQueue(ctx, "holder", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Subscribe(ctx, "requests", "requests.sub", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("holder", OutMessage{Body: []byte("h"), MessageID: "h1"}); err != nil {
+				return err
+			}
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+
+	before := f.snapshot()
+	// A short-deadline caller cancels while queued and must leave zero effects.
+	shortCtx, stopShort := context.WithTimeout(ctx, 50*time.Millisecond)
+	if seq, err := e.SendOne(shortCtx, "requests", OutMessage{Body: []byte("expired"), MessageID: "expired"}); seq != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		stopShort()
+		close(release)
+		t.Fatalf("short-deadline SendOne seq=%d err=%v, want context.DeadlineExceeded", seq, err)
+	}
+	stopShort()
+
+	// A normal caller waits past the old 600ms busy-exhaustion window and succeeds.
+	timer := time.AfterFunc(800*time.Millisecond, func() { close(release) })
+	defer timer.Stop()
+	seq, err := e.SendOne(ctx, "requests", OutMessage{Body: []byte("ok"), MessageID: "ok-1"})
+	if herr := <-holderDone; herr != nil {
+		t.Fatal(herr)
+	}
+	if err != nil || seq <= 0 {
+		t.Fatalf("queued SendOne seq=%d err=%v, want success after release", seq, err)
+	}
+	after := f.snapshot()
+	if after.Busy != before.Busy || after.Rollbacks != before.Rollbacks {
+		t.Fatalf("expected zero SQLITE_BUSY/rollbacks under serialized admission: before=%+v after=%+v", before, after)
+	}
+	msgs, err := e.Receive(ctx, "requests.sub", ReceiveOptions{MaxMessages: 10})
+	if err != nil || len(msgs) != 1 || msgs[0].MessageID != "ok-1" {
+		t.Fatalf("received %+v (err=%v), want exactly ok-1", msgs, err)
+	}
+}
+
+// TestRemoteConcurrentTopicFanoutUnderRealisticRTT reproduces the Hilo multi-region
+// concurrent topic fan-out pattern WITHOUT any artificial held transaction:
+// 9 concurrent topic SendOne calls + concurrent Receive/Complete consumers +
+// enabled background maintenance over loopback Hrana with realistic per-HTTP RTT.
+func TestRemoteConcurrentTopicFanoutUnderRealisticRTT(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, false) // background maintenance enabled, matching production
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	topics := []string{"fanout.order", "fanout.user", "fanout.worker"}
+	regions := []string{"mahalo", "copilot", "nova"}
+	for _, topic := range topics {
+		for _, region := range regions {
+			sub := fmt.Sprintf("%s.%s", topic, region)
+			if err := e.Subscribe(ctx, topic, sub, &Filter{Expr: fmt.Sprintf(`subject == %q`, region)}); err != nil {
+				t.Fatalf("subscribe %s -> %s: %v", topic, sub, err)
+			}
+		}
+	}
+
+	// 80ms per Hrana HTTP call overlaps multi-statement remote transactions and
+	// reliably triggers busy-lock storms on unserialized pools.
+	f.delay.Store(int64(80 * time.Millisecond))
+	before := f.snapshot()
+
+	// Send 9 distinct topic messages concurrently.
+	var sendWG sync.WaitGroup
+	sendErrs := make(chan error, 9)
+	wantIDs := make(map[string]bool, 9)
+	for _, topic := range topics {
+		for _, region := range regions {
+			id := fmt.Sprintf("req-%s-%s", topic, region)
+			wantIDs[id] = true
+			topic, region, id := topic, region, id
+			sendWG.Add(1)
+			go func() {
+				defer sendWG.Done()
+				seq, err := e.SendOne(ctx, topic, OutMessage{
+					Body:      []byte(id),
+					MessageID: id,
+					Subject:   region,
+				})
+				if err != nil {
+					sendErrs <- fmt.Errorf("%s/%s: %w", topic, region, err)
+				} else if seq <= 0 {
+					sendErrs <- fmt.Errorf("%s/%s: unexpected seq=%d", topic, region, seq)
+				}
+			}()
+		}
+	}
+	sendWG.Wait()
+	close(sendErrs)
+	for err := range sendErrs {
+		t.Fatalf("concurrent topic SendOne failed: %v", err)
+	}
+
+	// Receive and settle all 9 messages concurrently across all 9 subscriptions.
+	var recvWG sync.WaitGroup
+	var gotMu sync.Mutex
+	gotIDs := make(map[string]int, 9)
+	recvErrs := make(chan error, 9)
+	for _, topic := range topics {
+		for _, region := range regions {
+			sub := fmt.Sprintf("%s.%s", topic, region)
+			recvWG.Add(1)
+			go func() {
+				defer recvWG.Done()
+				msgs, err := e.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4})
+				if err != nil {
+					recvErrs <- fmt.Errorf("receive %s: %w", sub, err)
+					return
+				}
+				for _, m := range msgs {
+					if err := e.Complete(ctx, sub, m.SeqNumber, m.LockToken); err != nil {
+						recvErrs <- fmt.Errorf("complete %s seq=%d: %w", sub, m.SeqNumber, err)
+						return
+					}
+					gotMu.Lock()
+					gotIDs[m.MessageID]++
+					gotMu.Unlock()
+				}
+			}()
+		}
+	}
+	recvWG.Wait()
+	close(recvErrs)
+	for err := range recvErrs {
+		t.Fatalf("concurrent receive/complete failed: %v", err)
+	}
+
+	after := f.snapshot()
+	if after.Busy != before.Busy || after.Rollbacks != before.Rollbacks {
+		t.Fatalf("concurrent fan-out saw SQLITE_BUSY/rollbacks: busy=%d rollbacks=%d",
+			after.Busy-before.Busy, after.Rollbacks-before.Rollbacks)
+	}
+	if len(gotIDs) != len(wantIDs) {
+		t.Fatalf("settled %d unique messages, want %d (got=%v)", len(gotIDs), len(wantIDs), gotIDs)
+	}
+	for id := range wantIDs {
+		if gotIDs[id] != 1 {
+			t.Fatalf("message %q settled %d times, want 1", id, gotIDs[id])
+		}
+	}
+	for _, topic := range topics {
+		for _, region := range regions {
+			sub := fmt.Sprintf("%s.%s", topic, region)
+			st, err := e.Stats(ctx, sub)
+			if err != nil || st.Total != 0 {
+				t.Fatalf("%s not drained: stats=%+v err=%v", sub, st, err)
+			}
+		}
+	}
+	var integrity string
+	if err := f.db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity_check=%q err=%v", integrity, err)
+	}
+}

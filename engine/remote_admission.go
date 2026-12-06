@@ -1,0 +1,406 @@
+package engine
+
+import (
+	"container/list"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+// remoteWriter serializes this owner's remote write attempts before they occupy
+// SQL connections. The provider pool remains available to ordinary reads.
+// Four FIFO priority tiers keep lease renewals and settlements ahead of
+// ordinary foreground writes, and foreground writes ahead of periodic
+// background maintenance, each with bounded bursts so no tier can starve.
+// Active SQL cannot be preempted.
+type remoteWriter struct {
+	mu          sync.Mutex
+	closed      bool
+	held        bool
+	urgentBurst int
+	renewBurst  int
+	normalBurst int
+	maxWaiters  int // 0 -> defaultMaxRemoteWriteWaiters
+	waiters     int // invariant: renew.Len() + urgent.Len() + normal.Len() + background.Len()
+	normal      list.List
+	urgent      list.List
+	renew       list.List
+	background  list.List
+	renewGroups int // bounded short-lived owners of pending coalesced renewals
+}
+
+const (
+	maxLeaseWriteBurst           = 4
+	maxNormalWriteBurst          = 8
+	defaultMaxRemoteWriteWaiters = 1024
+)
+
+type remoteWriteWaiter struct {
+	ready   chan struct{}
+	queue   *list.List
+	element *list.Element
+	granted bool
+	renewal *renewalGroup // nil for ordinary caller-owned attempts
+}
+
+type leaseWritePriorityKey struct{}
+type renewWritePriorityKey struct{}
+
+func leaseWriteContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, leaseWritePriorityKey{}, true)
+}
+
+func (e *Engine) leaseWriteContext(ctx context.Context) context.Context {
+	if !e.db.remote {
+		return ctx
+	}
+	return leaseWriteContext(ctx)
+}
+
+func renewWriteContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, renewWritePriorityKey{}, true)
+}
+
+func (e *Engine) renewWriteContext(ctx context.Context) context.Context {
+	if !e.db.remote {
+		return ctx
+	}
+	return renewWriteContext(ctx)
+}
+
+func (w *remoteWriter) waiterLimitLocked() int {
+	if w.maxWaiters > 0 {
+		return w.maxWaiters
+	}
+	return defaultMaxRemoteWriteWaiters
+}
+
+func (w *remoteWriter) pushWaiterLocked(q *list.List, p *remoteWriteWaiter) {
+	p.queue = q
+	p.element = q.PushBack(p)
+	w.waiters++
+}
+
+func (w *remoteWriter) removeWaiterLocked(p *remoteWriteWaiter) {
+	if p.element != nil {
+		p.queue.Remove(p.element)
+		p.element = nil
+		w.waiters--
+	}
+}
+
+func (w *remoteWriter) acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, ErrClosed
+	}
+	renewal, _ := ctx.Value(renewWritePriorityKey{}).(bool)
+	urgent, _ := ctx.Value(leaseWritePriorityKey{}).(bool)
+	maintenance := ctx.Value(maintenanceContextKey{}) != nil
+	if !w.held && w.waiters == 0 {
+		w.held = true
+		// A new contention period starts without inherited priority debt.
+		w.urgentBurst = 0
+		w.renewBurst = 0
+		w.normalBurst = 0
+		switch {
+		case renewal:
+			// Count this grant too if lower-priority work arrives while it runs.
+			w.renewBurst = 1
+		case urgent:
+			w.urgentBurst = 1
+		case !maintenance:
+			w.normalBurst = 1
+		}
+		w.mu.Unlock()
+		return w.releaseFunc(), nil
+	}
+	if limit := w.waiterLimitLocked(); w.waiters >= limit {
+		w.mu.Unlock()
+		return nil, fmt.Errorf("%w: remote write admission queue full (%d waiters)", ErrUnavailable, limit)
+	}
+	q := &w.normal
+	switch {
+	case renewal:
+		q = &w.renew
+	case urgent:
+		q = &w.urgent
+	case maintenance:
+		q = &w.background
+	}
+	p := &remoteWriteWaiter{ready: make(chan struct{})}
+	w.pushWaiterLocked(q, p)
+	w.mu.Unlock()
+	return w.await(ctx, p)
+}
+
+func (w *remoteWriter) await(ctx context.Context, p *remoteWriteWaiter) (func(), error) {
+	select {
+	case <-p.ready:
+	case <-ctx.Done():
+	}
+	w.mu.Lock()
+	// Cancellation can race a grant. If the grant won, return that permit
+	// before reporting cancellation; no SQL connection has been acquired yet.
+	if err := ctx.Err(); err != nil {
+		w.removeWaiterLocked(p)
+		if p.granted {
+			w.releaseLocked()
+		}
+		w.mu.Unlock()
+		return nil, err
+	}
+	if w.closed {
+		if p.granted {
+			w.releaseLocked()
+		}
+		w.mu.Unlock()
+		return nil, ErrClosed
+	}
+	granted := p.granted
+	w.mu.Unlock()
+	if !granted {
+		// ready is closed only by a grant or Close.
+		return nil, ErrClosed
+	}
+	return w.releaseFunc(), nil
+}
+
+func (w *remoteWriter) releaseFunc() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.releaseLocked()
+		})
+	}
+}
+
+func (w *remoteWriter) releaseLocked() {
+	w.held = false
+	if w.closed {
+		return
+	}
+	lowerThanRenew := w.urgent.Len() + w.normal.Len() + w.background.Len()
+	lowerThanUrgent := w.normal.Len() + w.background.Len()
+	var q *list.List
+	switch {
+	case w.renew.Len() > 0 && (lowerThanRenew == 0 || w.renewBurst < maxLeaseWriteBurst):
+		q = &w.renew
+		if w.renewBurst < maxLeaseWriteBurst {
+			w.renewBurst++
+		}
+	case w.urgent.Len() > 0 && (lowerThanUrgent == 0 || w.urgentBurst < maxLeaseWriteBurst):
+		q = &w.urgent
+		w.renewBurst = 0
+		if w.urgentBurst < maxLeaseWriteBurst {
+			w.urgentBurst++
+		}
+	case w.normal.Len() > 0 && (w.background.Len() == 0 || w.normalBurst < maxNormalWriteBurst):
+		q = &w.normal
+		w.renewBurst = 0
+		w.urgentBurst = 0
+		if w.normalBurst < maxNormalWriteBurst {
+			w.normalBurst++
+		}
+	case w.background.Len() > 0:
+		q = &w.background
+		w.renewBurst = 0
+		w.urgentBurst = 0
+		w.normalBurst = 0
+	default:
+		w.renewBurst = 0
+		w.urgentBurst = 0
+		w.normalBurst = 0
+		return
+	}
+	p := q.Front().Value.(*remoteWriteWaiter)
+	w.removeWaiterLocked(p)
+	p.granted = true
+	if p.renewal != nil {
+		p.renewal.sealed = true // membership cannot grow after this grant
+	}
+	w.held = true
+	close(p.ready)
+}
+
+func (w *remoteWriter) close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	for _, q := range []*list.List{&w.normal, &w.urgent, &w.renew, &w.background} {
+		for q.Len() > 0 {
+			p := q.Front().Value.(*remoteWriteWaiter)
+			w.removeWaiterLocked(p)
+			close(p.ready)
+		}
+	}
+}
+
+// remoteExecAttempt holds admission until the issued statement and its SQL
+// lease have finished. A false issued result is a definite pre-SQL failure.
+func (d *db) remoteExecAttempt(ctx context.Context, query string, buildArgs func() []any) (result sql.Result, err error, issued bool) {
+	release, err := d.writer.acquire(ctx)
+	if err != nil {
+		return nil, err, false
+	}
+	defer release()
+	conn, err := d.sql.Conn(ctx)
+	if err != nil {
+		return nil, err, false
+	}
+	defer conn.Close()
+	args := buildArgs()
+	if err := checkCtx(ctx); err != nil {
+		return nil, err, false
+	}
+	result, err = conn.ExecContext(ctx, query, args...)
+	return result, err, true
+}
+
+// remoteReturningAttempt distinguishes pool/admission, Query, and row-reading
+// failures so the existing no-replay contract for an issued RETURNING write is
+// retained. Time-sensitive arguments are built only after both waits finish.
+func (d *db) remoteReturningAttempt(ctx context.Context, query string, buildArgs func() []any, scan func(*sql.Rows) error) (issued, queried bool, err error) {
+	release, err := d.writer.acquire(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer release()
+	conn, err := d.sql.Conn(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer conn.Close()
+	return remoteReturningOnConn(ctx, conn, query, buildArgs, scan)
+}
+
+// remoteReturningOnConn is shared by ordinary and coalesced renewals. Its
+// caller retains the write permit and SQL lease through rows close and EOF.
+func remoteReturningOnConn(ctx context.Context, conn *sql.Conn, query string, buildArgs func() []any, scan func(*sql.Rows) error) (issued, queried bool, err error) {
+	args := buildArgs()
+	if err := checkCtx(ctx); err != nil {
+		return false, false, err
+	}
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return true, false, err
+	}
+	defer rows.Close()
+	err = scan(rows)
+	if err == nil {
+		err = rows.Err()
+	}
+	closeErr := rows.Close()
+	if err == nil {
+		err = closeErr
+	}
+	return true, true, err
+}
+
+func (d *db) remoteReturningWrite(ctx context.Context, query string, buildArgs func() []any, scan func(*sql.Rows) error) error {
+	if !d.enter() {
+		return ErrClosed
+	}
+	defer d.inFlight.Done()
+	return d.retryRemoteReturning(ctx, func() (bool, bool, error) {
+		return d.remoteReturningAttempt(ctx, query, buildArgs, scan)
+	})
+}
+
+// The caller has already registered the operation's Close owner. Every retry
+// ends its real SQL lease and permit before backing off and joining the FIFO
+// again. Coalescing does not authorize any additional write replay.
+func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, queried bool, err error)) error {
+	var err error
+	for i := 0; i < d.attempts(); i++ {
+		if err = d.beforeRemoteAttempt(ctx, i); err != nil {
+			return err
+		}
+		var issued, queried bool
+		issued, queried, err = attempt()
+		if !issued {
+			if ctxErr := checkCtx(ctx); ctxErr != nil {
+				return ctxErr
+			}
+			if d.retryable(err) {
+				continue
+			}
+			return err
+		}
+		if !queried {
+			if d.retryableWrite(err) {
+				continue
+			}
+			if remoteWriteMayHaveCommitted(err) {
+				return unknownRemoteWrite(err)
+			}
+			return err
+		}
+		if err != nil {
+			return unknownRemoteWrite(err)
+		}
+		return nil
+	}
+	return err
+}
+
+// The permit covers exactly one transaction attempt, through driver Commit or
+// Rollback and SQL-lease return. The outer retry loop backs off without it.
+func (e *Engine) remoteTransactionAttempt(ctx context.Context, fn func(context.Context, *txn) error, readOnly bool) (ferr, cerr error, commitNotStarted bool, beginErr error) {
+	if !readOnly {
+		release, err := e.db.writer.acquire(ctx)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer release()
+	}
+	observationEpoch := e.observationEpoch()
+	conn, err := e.db.sql.Conn(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	// Cancellation can make database/sql's background rollback mark Tx done
+	// before the driver finishes. Rollback then returns ErrTxDone immediately;
+	// Conn.Close is the barrier that waits for the transaction's SQL lease.
+	defer conn.Close()
+	if err := checkCtx(ctx); err != nil {
+		return nil, nil, false, err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := checkCtx(ctx); err != nil {
+		return nil, nil, false, err
+	}
+	attempt := &txn{tx: tx, caller: ctx, exec: e.db.stmtCtx(ctx), observationEpoch: observationEpoch}
+	if ferr = fn(e.db.stmtCtx(ctx), attempt); ferr != nil {
+		return ferr, nil, false, nil
+	}
+	if readOnly {
+		// Read-only snapshots publish no topology or event mutations, so they
+		// never block on the write commit sequencer.
+		if err := checkCtx(attempt.caller); err != nil {
+			return nil, err, true, nil
+		}
+		if err := attempt.tx.Commit(); err != nil {
+			var notStarted *remoteCommitNotStartedError
+			if errors.As(err, &notStarted) {
+				return nil, notStarted.cause, true, nil
+			}
+			return nil, err, false, nil
+		}
+		return nil, nil, false, nil
+	}
+	cerr, commitNotStarted = e.commitAttempt(attempt)
+	return nil, cerr, commitNotStarted, nil
+}
