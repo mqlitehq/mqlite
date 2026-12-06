@@ -716,7 +716,7 @@ func (e *Engine) tryZeroMatchTopicFastRemote(ctx context.Context, plan *sendOneF
 	return true, nil
 }
 
-func (e *Engine) tryDedupSendFastRemote(ctx context.Context, plan *sendOneFastPlan) (int64, bool, bool, error) {
+func (e *Engine) tryDedupSendFastRemote(ctx context.Context, plan *sendOneFastPlan, permit *preAcquiredRemoteWrite) (int64, bool, bool, error) {
 	insertSQL, lookupSQL := plan.dedupSQLs()
 	batchSQL := "BEGIN;\n" + insertSQL + ";\n" + fencedDedupUpsertSQL + ";\n" + lookupSQL + ";\nCOMMIT"
 	epoch := e.observationEpoch()
@@ -727,7 +727,7 @@ func (e *Engine) tryDedupSendFastRemote(ctx context.Context, plan *sendOneFastPl
 		existHash   sql.NullString
 		hasExist    bool
 	)
-	err := e.db.queryFreshWrite(ctx, batchSQL, func() []any {
+	err := e.db.queryFreshWriteWithPermit(ctx, permit, batchSQL, func() []any {
 		skipped = false
 		insertedSeq = 0
 		existSeq = 0
@@ -848,7 +848,8 @@ func (e *Engine) trySendOneFastRemote(ctx context.Context, name string, m OutMes
 		handled, err := e.tryZeroMatchTopicFastRemote(ctx, plan)
 		return 0, false, handled, err
 	}
-	seq, conflict, outcome, err := e.coalesceFastSend(ctx, plan)
+	seq, conflict, outcome, permit, err := e.coalesceFastSend(ctx, plan)
+	defer permit.finish()
 	switch outcome {
 	case sendCoalesceDone:
 		return seq, conflict, true, err
@@ -856,14 +857,14 @@ func (e *Engine) trySendOneFastRemote(ctx context.Context, name string, m OutMes
 		return 0, false, false, nil
 	}
 	if plan.dedup {
-		return e.tryDedupSendFastRemote(ctx, plan)
+		return e.tryDedupSendFastRemote(ctx, plan, permit)
 	}
 	epoch := e.observationEpoch()
 	var skipped bool
 	seq = 0
 	var gotQueues []string
 	var lastSeq int64
-	err = e.db.queryFreshWrite(ctx, plan.query(), func() []any {
+	err = e.db.queryFreshWriteWithPermit(ctx, permit, plan.query(), func() []any {
 		seq = 0
 		lastSeq = 0
 		gotQueues = gotQueues[:0]

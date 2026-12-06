@@ -94,31 +94,48 @@ func sendMergeSize(plan *sendOneFastPlan) (int, bool) {
 	return n, true
 }
 
-func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (int64, bool, sendCoalesceOutcome, error) {
+func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (int64, bool, sendCoalesceOutcome, *preAcquiredRemoteWrite, error) {
 	d := e.db
 	if !d.isRemoteHTTP() {
-		return 0, false, sendCoalesceSkipped, nil
+		return 0, false, sendCoalesceSkipped, nil, nil
 	}
 	size, eligible := sendMergeSize(plan)
 	if !eligible {
-		return 0, false, sendCoalesceSkipped, nil
+		return 0, false, sendCoalesceSkipped, nil, nil
 	}
 	// Match Close admission lock order: closeMu -> writer.mu.
 	d.closeMu.Lock()
 	if d.closing {
 		d.closeMu.Unlock()
-		return 0, false, sendCoalesceSkipped, nil // direct path records ErrClosed cleanly
+		return 0, false, sendCoalesceSkipped, nil, nil // direct path records ErrClosed cleanly
 	}
 	if err := ctx.Err(); err != nil {
 		d.closeMu.Unlock()
-		return 0, false, sendCoalesceSkipped, err // direct path records cancellation cleanly
+		return 0, false, sendCoalesceSkipped, nil, err // direct path records cancellation cleanly
 	}
 	w := &d.writer
 	w.mu.Lock()
-	if w.closed || (!w.held && w.waiters == 0) {
+	if w.closed {
 		w.mu.Unlock()
 		d.closeMu.Unlock()
-		return 0, false, sendCoalesceSkipped, nil // idle writer runs immediately with zero delay
+		return 0, false, sendCoalesceSkipped, nil, nil
+	}
+	if !w.held && w.waiters == 0 {
+		// Atomically claim the idle writer permit before unlocking w.mu so
+		// simultaneous burst callers immediately observe w.held=true and join
+		// a sendGroup instead of racing into separate serialized writes.
+		w.held = true
+		w.urgentBurst = 0
+		w.renewBurst = 0
+		w.normalBurst = 1
+		permit := &preAcquiredRemoteWrite{
+			releaseFn: w.releaseFunc(),
+			inFlight:  &d.inFlight,
+		}
+		d.inFlight.Add(1)
+		w.mu.Unlock()
+		d.closeMu.Unlock()
+		return 0, false, sendCoalesceSkipped, permit, nil // idle writer runs immediately with zero delay
 	}
 	var g *sendGroup
 	if tail := w.normal.Back(); tail != nil {
@@ -134,7 +151,7 @@ func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (i
 		if w.sendGroups >= maxPendingSendGroups || w.waiters >= w.waiterLimitLocked() {
 			w.mu.Unlock()
 			d.closeMu.Unlock()
-			return 0, false, sendCoalesceSkipped, nil // direct path handles FIFO fallback or ErrUnavailable
+			return 0, false, sendCoalesceSkipped, nil, nil // direct path handles FIFO fallback or ErrUnavailable
 		}
 		groupCtx, attempt := startStorage(context.Background(), "write")
 		groupCtx, cancel := context.WithCancel(groupCtx)
@@ -161,7 +178,8 @@ func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (i
 	if created {
 		go g.run()
 	}
-	return g.wait(m)
+	seq, conflict, outcome, err := g.wait(m)
+	return seq, conflict, outcome, nil, err
 }
 
 func (g *sendGroup) leaveLocked(m *sendMember) bool {
