@@ -950,6 +950,49 @@ func TestRemoteOutcomeUnknownPropagates(t *testing.T) {
 	}
 }
 
+func TestRemoteUnavailablePropagatesAndPreservesDeleteUnknown(t *testing.T) {
+	ctx := context.Background()
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(wire.ErrorBody{
+			Code:    "unavailable",
+			Message: "remote write admission queue full",
+		})
+	}))
+	defer stub.Close()
+
+	cli, err := mqlite.Open(ctx, stub.URL)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := cli.SendOne(ctx, "q", mqlite.OutMessage{Body: []byte("x")}); !errors.Is(err, mqlite.ErrUnavailable) || errors.Is(err, mqlite.ErrOutcomeUnknown) {
+		t.Fatalf("SendOne error = %v; want ErrUnavailable (not ErrOutcomeUnknown)", err)
+	}
+	if _, err := cli.Receive(ctx, "q"); !errors.Is(err, mqlite.ErrUnavailable) {
+		t.Fatalf("Receive error = %v; want ErrUnavailable", err)
+	}
+	if _, err := cli.CreateKey(ctx, mqlite.CreateKeyOptions{
+		ID:          "0123456789abcdef0123456789abcdef",
+		Name:        "k",
+		Permissions: []string{"send"},
+	}); !errors.Is(err, mqlite.ErrUnavailable) {
+		t.Fatalf("CreateKey error = %v; want ErrUnavailable", err)
+	}
+	if _, err := cli.ListKeys(ctx, "", 10); !errors.Is(err, mqlite.ErrUnavailable) {
+		t.Fatalf("ListKeys error = %v; want ErrUnavailable", err)
+	}
+	// Destructive lifecycle deletes MUST keep 5xx -> ErrOutcomeUnknown so callers
+	// reconcile instead of blindly replaying name-addressed deletes.
+	if err := cli.DeleteQueue(ctx, "q"); !errors.Is(err, mqlite.ErrOutcomeUnknown) || errors.Is(err, mqlite.ErrUnavailable) {
+		t.Fatalf("DeleteQueue 503 error = %v; want ErrOutcomeUnknown (not ErrUnavailable)", err)
+	}
+	if err := cli.DeleteSubscription(ctx, "t", "s"); !errors.Is(err, mqlite.ErrOutcomeUnknown) || errors.Is(err, mqlite.ErrUnavailable) {
+		t.Fatalf("DeleteSubscription 503 error = %v; want ErrOutcomeUnknown (not ErrUnavailable)", err)
+	}
+}
+
 // TestRemoteInvalidArgumentPropagates checks that a caller-side request error
 // (empty name / unknown enum) round-trips as the typed ErrInvalidArgument through a
 // real broker — server maps it to 400 invalid_argument and the SDK reconstructs the

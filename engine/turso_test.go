@@ -1434,7 +1434,7 @@ const (
 	tursoSoakCallTimeoutEnv = "MQLITE_TURSO_SOAK_CALL_TIMEOUT"
 	tursoSoakOutputEnv      = "MQLITE_TURSO_SOAK_OUTPUT"
 	tursoSoakBodyBytes      = 256
-	tursoSoakMaxInFlight    = 1
+	tursoSoakMaxInFlight    = 4
 	tursoSoakLaneStagger    = 250 * time.Millisecond
 )
 
@@ -2659,7 +2659,7 @@ func (r *tursoSoakRunner) summary(status string, failure *tursoSoakFailure) turs
 		Notes: []string{
 			"Trend evidence only; no performance threshold or SLA verdict is applied.",
 			fmt.Sprintf("One Engine connects directly to the dedicated verification database with four closed-loop lanes, a harness database-call concurrency limit of %d, and fixed %d ms lane-start staggering.", tursoSoakMaxInFlight, tursoSoakLaneStagger.Milliseconds()),
-			"The workload deliberately keeps harness foreground calls below the four-connection remote pool limit to provide headroom for background maintenance; it is not a capacity test.",
+			"All four lanes run concurrently against the engine's internal remote write admission and coalescing layer with background maintenance enabled.",
 			"A single failed maintenance pass may recover on the task's next complete pass; two consecutive failures or a failure still unrecovered after background workers stop fail the run, and recovered incidents remain in the evidence.",
 			"Maintenance evidence is copied from process-local observations and adds no remote database calls.",
 			"At most one non-final Stats or receipt-count sample with a connection failure may be a recorded gap; the next scheduled sample must recover, while another monitoring failure, any other operation or error code, or a final-sample failure fails the run.",

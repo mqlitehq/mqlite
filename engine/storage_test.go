@@ -8514,6 +8514,54 @@ func TestRemoteWriteGroupPipelineCancellationAndCloseSafety(t *testing.T) {
 	}
 }
 
+func TestRemoteExhaustedPreCommitBusyMapsToUnavailable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Confirmed pre-COMMIT SQLITE_BUSY exhaustion (always fails before COMMIT)
+	// wraps ErrUnavailable while keeping storageErrorCode == "busy".
+	d, _ := remoteDBFailingFirst(t, maxConnAttempts+2)
+	e := fakeRemoteEngine(d)
+	_, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("busy")})
+	if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("exhausted pre-COMMIT busy err=%v, want ErrUnavailable (not ErrOutcomeUnknown)", err)
+	}
+	if code := storageErrorCode(err); code != "busy" {
+		t.Fatalf("storageErrorCode(err)=%q, want busy", code)
+	}
+
+	// 2. Single-statement definite SQLITE_BUSY exhaustion on HTTP Hrana also
+	// returns ErrUnavailable rather than generic internal error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"baton":    nil,
+			"base_url": nil,
+			"results": []any{
+				map[string]any{
+					"type": "error",
+					"error": map[string]any{
+						"message": "database is locked",
+						"code":    "SQLITE_BUSY",
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	sdb, err := openHTTPHranaDB("libsql://" + strings.TrimPrefix(srv.URL, "http://") + "?tls=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdb.Close()
+	rd := &db{sql: sdb, remote: true, dsn: "libsql://" + strings.TrimPrefix(srv.URL, "http://") + "?tls=0"}
+	_, execErr := rd.exec(ctx, "INSERT INTO messages(queue,enqueued_at,body) VALUES('q',1,x'')")
+	if !errors.Is(execErr, ErrUnavailable) || errors.Is(execErr, ErrOutcomeUnknown) {
+		t.Fatalf("exhausted single-stmt SQLITE_BUSY err=%v, want ErrUnavailable (not ErrOutcomeUnknown)", execErr)
+	}
+}
+
 // TestRemoteSendConcurrencySublinearScaling enforces the non-linear concurrency
 // scaling requirement across all common remote SendOne workloads: within the
 // bounded pipeline window (C=16 at realistic WAN RTT with background maintenance

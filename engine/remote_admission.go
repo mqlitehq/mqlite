@@ -397,7 +397,10 @@ func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, q
 		}
 		if !queried {
 			if d.retryableWrite(err) {
-				continue
+				if i+1 < d.attempts() {
+					continue
+				}
+				return wrapExhaustedBusy(err)
 			}
 			if remoteWriteMayHaveCommitted(err) {
 				return unknownRemoteWrite(err)
@@ -409,7 +412,7 @@ func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, q
 		}
 		return nil
 	}
-	return err
+	return wrapExhaustedBusy(err)
 }
 
 // The permit covers exactly one transaction attempt, through driver Commit or

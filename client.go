@@ -379,7 +379,7 @@ func (c *Client) postObserved(ctx context.Context, path string, reqBody, respOut
 			// without echoing arbitrary text that could contain a partial secret.
 			eb.Message = "access key request failed"
 			switch eb.Code {
-			case "unauthenticated", "permission_denied", "key_conflict", "not_found", "invalid_argument", "message_too_large", "outcome_unknown", "internal", "canceled", "unimplemented":
+			case "unauthenticated", "permission_denied", "key_conflict", "not_found", "invalid_argument", "message_too_large", "outcome_unknown", "unavailable", "internal", "canceled", "unimplemented":
 			default:
 				eb.Code = ""
 			}
@@ -474,6 +474,8 @@ func mapErr(eb wire.ErrorBody) error {
 		return fmt.Errorf("%w: %s", ErrKeyConflict, eb.Message)
 	case "outcome_unknown":
 		return fmt.Errorf("%w: %s", ErrOutcomeUnknown, eb.Message)
+	case "unavailable":
+		return fmt.Errorf("%w: %s", ErrUnavailable, eb.Message)
 	default:
 		if eb.Code == "" {
 			return fmt.Errorf("mqlite: request failed")

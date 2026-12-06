@@ -84,3 +84,23 @@ func unknownRemoteWrite(err error) error {
 	// safe-retry sentinel once an issued write's acknowledgement is lost.
 	return fmt.Errorf("%w: %s", ErrOutcomeUnknown, err.Error())
 }
+
+// unavailableRemoteError wraps a confirmed pre-COMMIT or pre-execution remote
+// contention rejection (exhausted SQLITE_BUSY retries) so callers and the HTTP
+// broker classify it as ErrUnavailable (503 unavailable) while preserving the
+// single-cause error chain for storage observability.
+type unavailableRemoteError struct{ cause error }
+
+func (e *unavailableRemoteError) Error() string {
+	return fmt.Sprintf("%v: %v", ErrUnavailable, e.cause)
+}
+
+func (e *unavailableRemoteError) Unwrap() error        { return e.cause }
+func (e *unavailableRemoteError) Is(target error) bool { return target == ErrUnavailable }
+
+func wrapExhaustedBusy(err error) error {
+	if err == nil || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrOutcomeUnknown) || !isBusyErr(err) {
+		return err
+	}
+	return &unavailableRemoteError{cause: err}
+}
