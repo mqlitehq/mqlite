@@ -345,45 +345,79 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 	}
 }
 
-// remoteProbeQueueActive checks queue liveness and whether up to 2 claimable
-// active messages exist using the remote read pool, keeping empty Receive polls
-// off the single-writer admission queue.
-func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue string) (int, error) {
+// remoteProbeQueueActive checks queue liveness, whether up to 2 claimable
+// active messages exist, and (when attemptID != "") whether a live
+// receive_attempts record already exists, using the remote read pool so empty
+// Receive polls — including managed Receiver polls with AttemptID — stay off
+// the single-writer admission queue.
+func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue, attemptID string) (activeCount int, hasAttempt bool, err error) {
 	var state string
 	var expiresAt int64
-	var activeCount int
 	var found bool
 	var probeNow int64
-	err := e.db.queryFresh(ctx, `
-		SELECT q.lifecycle_state, q.expires_at,
-		       (SELECT COUNT(*) FROM (
-		          SELECT 1 FROM messages m
-		           WHERE m.queue=q.name AND m.state='active'
-		             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
-		           LIMIT 2))
-		  FROM queues q
-		 WHERE q.name=?`,
-		func() []any {
-			found = false
-			activeCount = 0
-			probeNow = e.now()
-			return []any{probeNow, probeNow, queue}
-		},
-		func(rows *sql.Rows) error {
-			if rows.Next() {
-				found = true
-				return rows.Scan(&state, &expiresAt, &activeCount)
-			}
-			return rows.Err()
-		})
+	if attemptID == "" {
+		err = e.db.queryFresh(ctx, `
+			SELECT q.lifecycle_state, q.expires_at,
+			       (SELECT COUNT(*) FROM (
+			          SELECT 1 FROM messages m
+			           WHERE m.queue=q.name AND m.state='active'
+			             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
+			           LIMIT 2))
+			  FROM queues q
+			 WHERE q.name=?`,
+			func() []any {
+				found = false
+				activeCount = 0
+				probeNow = e.now()
+				return []any{probeNow, probeNow, queue}
+			},
+			func(rows *sql.Rows) error {
+				if rows.Next() {
+					found = true
+					return rows.Scan(&state, &expiresAt, &activeCount)
+				}
+				return rows.Err()
+			})
+	} else {
+		var attemptExists int
+		err = e.db.queryFresh(ctx, `
+			SELECT q.lifecycle_state, q.expires_at,
+			       (SELECT COUNT(*) FROM (
+			          SELECT 1 FROM messages m
+			           WHERE m.queue=q.name AND m.state='active'
+			             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
+			           LIMIT 2)),
+			       EXISTS(SELECT 1 FROM receive_attempts ra
+			               WHERE ra.queue=q.name AND ra.attempt_id=? AND ra.expires_at>?)
+			  FROM queues q
+			 WHERE q.name=?`,
+			func() []any {
+				found = false
+				activeCount = 0
+				attemptExists = 0
+				probeNow = e.now()
+				return []any{probeNow, probeNow, attemptID, probeNow, queue}
+			},
+			func(rows *sql.Rows) error {
+				if rows.Next() {
+					found = true
+					if serr := rows.Scan(&state, &expiresAt, &activeCount, &attemptExists); serr != nil {
+						return serr
+					}
+					hasAttempt = attemptExists != 0
+					return nil
+				}
+				return rows.Err()
+			})
+	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if !found || state != "active" || (expiresAt > 0 && expiresAt <= probeNow) {
 		e.invalidateLifecycle(queue)
-		return 0, ErrQueueNotFound
+		return 0, false, ErrQueueNotFound
 	}
-	return activeCount, nil
+	return activeCount, hasAttempt, nil
 }
 
 // claimOneFastRemote executes the single fenced UPDATE ... RETURNING statement
@@ -440,7 +474,20 @@ func (e *Engine) claimOneFastRemote(ctx context.Context, q queueRow) (*Message, 
 }
 
 func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string, wokeFromNotify bool) ([]*Message, error) {
-	if !e.db.isRemoteHTTP() || attemptID != "" {
+	if !e.db.isRemoteHTTP() {
+		return e.claimRound(ctx, q, max, mode, attemptID)
+	}
+	if attemptID != "" {
+		if wokeFromNotify {
+			return e.claimRound(ctx, q, max, mode, attemptID)
+		}
+		activeCount, hasAttempt, err := e.remoteProbeQueueActive(ctx, q.name, attemptID)
+		if err != nil {
+			return nil, err
+		}
+		if !hasAttempt && activeCount == 0 {
+			return nil, nil
+		}
 		return e.claimRound(ctx, q, max, mode, attemptID)
 	}
 	if wokeFromNotify && max == 1 && mode == PeekLock {
@@ -453,13 +500,13 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 		}
 		// Another consumer may have won the notified message, or queue metadata
 		// drifted. Probe on the read pool before opening a write transaction.
-		activeCount, err := e.remoteProbeQueueActive(ctx, q.name)
+		activeCount, _, err := e.remoteProbeQueueActive(ctx, q.name, "")
 		if err != nil || activeCount == 0 {
 			return nil, err
 		}
 		return e.claimUpTo(ctx, q, max, mode)
 	}
-	activeCount, err := e.remoteProbeQueueActive(ctx, q.name)
+	activeCount, _, err := e.remoteProbeQueueActive(ctx, q.name, "")
 	if err != nil {
 		return nil, err
 	}

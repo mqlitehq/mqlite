@@ -7556,6 +7556,18 @@ func TestRemoteEmptyReceiveSkipsWriteAdmissionAndDetectsDeletedQueue(t *testing.
 	if afterPoll.Requests-beforePoll.Requests != 1 {
 		t.Fatalf("empty receive requests=%d, want 1 read probe", afterPoll.Requests-beforePoll.Requests)
 	}
+	// Managed Receiver polls pass AttemptID != ""; an empty queue with an unseen
+	// AttemptID must ALSO complete on the read pool without blocking on remoteWriter.
+	beforeAttemptPoll := f.snapshot()
+	msgs, err = e.Receive(pollCtx, "q", ReceiveOptions{MaxMessages: 1, AttemptID: "unseen-attempt-1"})
+	afterAttemptPoll := f.snapshot()
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("empty AttemptID receive during held write: len=%d err=%v", len(msgs), err)
+	}
+	if afterAttemptPoll.Requests-beforeAttemptPoll.Requests != 1 || afterAttemptPoll.Begins != beforeAttemptPoll.Begins {
+		t.Fatalf("empty AttemptID receive requests=%d begins=%d, want 1/0",
+			afterAttemptPoll.Requests-beforeAttemptPoll.Requests, afterAttemptPoll.Begins-beforeAttemptPoll.Begins)
+	}
 	release()
 	if err := <-holderDone; err != nil {
 		t.Fatal(err)
@@ -7564,7 +7576,25 @@ func TestRemoteEmptyReceiveSkipsWriteAdmissionAndDetectsDeletedQueue(t *testing.
 	f.insertHook = nil
 	f.mu.Unlock()
 
+	// Verify AttemptID replay still works when a committed receive_attempts row exists
+	// even after the queue becomes empty of active messages.
+	if _, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("attempt-replay")}); err != nil {
+		t.Fatal(err)
+	}
+	firstAttempt, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, AttemptID: "seen-attempt-1"})
+	if err != nil || len(firstAttempt) != 1 || string(firstAttempt[0].Body) != "attempt-replay" {
+		t.Fatalf("first AttemptID receive: len=%d err=%v", len(firstAttempt), err)
+	}
+	replayAttempt, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, AttemptID: "seen-attempt-1"})
+	if err != nil || len(replayAttempt) != 1 || replayAttempt[0].SeqNumber != firstAttempt[0].SeqNumber || replayAttempt[0].LockToken != firstAttempt[0].LockToken {
+		t.Fatalf("replayed AttemptID receive mismatch: got=%+v want seq=%d", replayAttempt, firstAttempt[0].SeqNumber)
+	}
+	if err := e.Complete(ctx, "q", firstAttempt[0].SeqNumber, firstAttempt[0].LockToken); err != nil {
+		t.Fatal(err)
+	}
+
 	// Wake-from-notify long-poll claims in 1 single HTTP write (no read probe).
+	beforeLongPoll := f.snapshot()
 	recvDone := make(chan []*Message, 1)
 	recvErr := make(chan error, 1)
 	go func() {
@@ -7574,7 +7604,7 @@ func TestRemoteEmptyReceiveSkipsWriteAdmissionAndDetectsDeletedQueue(t *testing.
 	}()
 	// Wait until the initial empty probe completes and the consumer is parked.
 	deadline := time.Now().Add(2 * time.Second)
-	for f.snapshot().Requests == afterPoll.Requests && time.Now().Before(deadline) {
+	for f.snapshot().Requests == beforeLongPoll.Requests && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(20 * time.Millisecond)
