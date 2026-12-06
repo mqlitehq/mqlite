@@ -1243,6 +1243,97 @@ func TestTursoConcurrentTopicFanout(t *testing.T) {
 		t.Logf("Turso 9-way topic fan-out round %d OK: 9 concurrent sends=%s, total=%s",
 			round, sendElapsed.Round(time.Millisecond), time.Since(roundStart).Round(time.Millisecond))
 	}
+
+	// Multi-subscription broadcast fan-out (every send matches 2 subscriptions
+	// atomically via single-statement INSERT ... SELECT ... RETURNING id, CAST(queue AS BLOB))
+	// plus 0-match filtered no-op on real Turso Cloud.
+	bTopic := prefix + ".broadcast"
+	bAll := bTopic + ".all"
+	bEU := bTopic + ".eu"
+	bAP := bTopic + ".ap"
+	if err := ebg.Subscribe(ctx, bTopic, bAll, nil); err != nil {
+		t.Fatalf("subscribe %s: %v", bAll, err)
+	}
+	if err := ebg.Subscribe(ctx, bTopic, bEU, &Filter{Expr: `subject == "eu"`}); err != nil {
+		t.Fatalf("subscribe %s: %v", bEU, err)
+	}
+	if err := ebg.Subscribe(ctx, bTopic, bAP, &Filter{Expr: `subject == "ap"`}); err != nil {
+		t.Fatalf("subscribe %s: %v", bAP, err)
+	}
+	t.Cleanup(func() {
+		cctx, cancelCleanup := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancelCleanup()
+		for _, sub := range []string{bAll, bEU, bAP} {
+			_, _ = ebg.DeleteSubscriptionWithOptions(cctx, bTopic, sub, DeleteOptions{Force: true})
+		}
+	})
+
+	bStart := time.Now()
+	const bCount = 6
+	var bWG sync.WaitGroup
+	bErrs := make(chan error, bCount+2)
+	for i := 0; i < bCount; i++ {
+		i := i
+		bWG.Add(1)
+		go func() {
+			defer bWG.Done()
+			region := "eu"
+			if i%2 == 1 {
+				region = "ap"
+			}
+			seq, err := ebg.SendOne(ctx, bTopic, OutMessage{
+				MessageID: fmt.Sprintf("bc-%d", i),
+				Subject:   region,
+				Body:      []byte(fmt.Sprintf("broadcast-%d", i)),
+			})
+			if err != nil {
+				bErrs <- fmt.Errorf("broadcast %d: %w", i, err)
+			} else if seq <= 0 {
+				bErrs <- fmt.Errorf("broadcast %d: seq=%d", i, seq)
+			}
+		}()
+	}
+	// Concurrent 0-match publishes on the same topic must return (0, nil).
+	for i := 0; i < 2; i++ {
+		i := i
+		bWG.Add(1)
+		go func() {
+			defer bWG.Done()
+			seq, err := ebg.SendOne(ctx, bTopic, OutMessage{
+				Subject: "unmatched",
+				Body:    []byte(fmt.Sprintf("noop-%d", i)),
+			})
+			if err != nil {
+				bErrs <- fmt.Errorf("zero-match %d: %w", i, err)
+			} else if seq != 0 {
+				bErrs <- fmt.Errorf("zero-match %d: seq=%d, want 0", i, seq)
+			}
+		}()
+	}
+	bWG.Wait()
+	bSendElapsed := time.Since(bStart)
+	close(bErrs)
+	for err := range bErrs {
+		t.Fatalf("Turso multi-sub broadcast failed: %v", err)
+	}
+	for _, check := range []struct {
+		sub  string
+		want int64
+	}{
+		{bAll, bCount},
+		{bEU, bCount / 2},
+		{bAP, bCount / 2},
+	} {
+		st, err := ebg.Stats(ctx, check.sub)
+		if err != nil || st.Active != check.want {
+			t.Fatalf("broadcast %s active=%d err=%v, want %d", check.sub, st.Active, err, check.want)
+		}
+		ms, err := ebg.Receive(ctx, check.sub, ReceiveOptions{MaxMessages: int(check.want) + 2, Mode: ReceiveAndDelete})
+		if err != nil || int64(len(ms)) != check.want {
+			t.Fatalf("drain broadcast %s got=%d err=%v, want %d", check.sub, len(ms), err, check.want)
+		}
+	}
+	t.Logf("Turso multi-sub broadcast (6x2 fan-out + 2 zero-match) OK in %s", bSendElapsed.Round(time.Millisecond))
 }
 
 // TestTursoBatchSettle exercises the batch settle path against a REAL remote libSQL DB, which is

@@ -43,6 +43,9 @@ type Engine struct {
 	tcache map[string][]target // remote topic routing cache, fenced in SQL on every fast write
 	qepoch uint64              // invalidates cache fills racing metadata changes
 
+	warmMu  sync.Mutex
+	warming map[string]*routeWarmCall // deduplicates cold remote route warm-ups per address
+
 	filterMu    sync.Mutex              // guards filterCache
 	filterCache map[string]*filterEntry // compiled subscription filters, keyed by subscription
 
@@ -154,6 +157,7 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		lifecycleWake:    make(chan struct{}, 1),
 		qcache:           map[string]queueRow{},
 		tcache:           map[string][]target{},
+		warming:          map[string]*routeWarmCall{},
 		filterCache:      map[string]*filterEntry{},
 		maxMsgBytes:      maxMsg,
 		maxSubscriptions: maxSubscriptions,
@@ -1115,11 +1119,11 @@ func (e *Engine) sendTracked(ctx context.Context, name string, ms []OutMessage, 
 		}
 	}
 	if e.db.isRemoteHTTP() && len(ms) == 1 {
-		if seq, handled, err := e.trySendOneFastRemote(ctx, name, ms[0], atMs, forced); handled {
+		if seq, conflict, handled, err := e.trySendOneFastRemote(ctx, name, ms[0], atMs, forced); handled {
 			if err != nil {
 				return nil, nil, err
 			}
-			return []int64{seq}, []bool{false}, nil
+			return []int64{seq}, []bool{conflict}, nil
 		}
 	}
 	seqs := make([]int64, len(ms))

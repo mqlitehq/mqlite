@@ -5281,7 +5281,13 @@ func testHTTPHranaCommittedInvalidAcknowledgement(t *testing.T, acknowledgement 
 	}
 	before := f.snapshot()
 	armed.Store(true)
-	_, err := e.Send(ctx, "commit-ack", OutMessage{Body: []byte("once")})
+	// Use Engine.Tx so this test continues exercising an explicit interactive
+	// COMMIT acknowledgement even though single-message Send now takes the 1-RTT
+	// auto-commit fast path. Fast-send acknowledgement tampering is tested beside it.
+	err := e.Tx(ctx, func(tx *EngineTx) error {
+		_, err := tx.SendOne("commit-ack", OutMessage{Body: []byte("once")})
+		return err
+	})
 	var rows int
 	if readErr := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, "commit-ack").Scan(&rows); readErr != nil {
 		t.Fatal(readErr)
@@ -5292,6 +5298,64 @@ func testHTTPHranaCommittedInvalidAcknowledgement(t *testing.T, acknowledgement 
 	}
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("committed malformed acknowledgement = %v; want ErrOutcomeUnknown", err)
+	}
+}
+
+func TestHTTPHranaFastSendMalformedAcknowledgementIsUnknown(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	var armed atomic.Bool
+	var changed atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			http.Error(w, "fixture request read failed", http.StatusBadRequest)
+			return
+		}
+		var pipeline struct {
+			Requests []sqliteHranaRequest `json:"requests"`
+		}
+		if err := json.Unmarshal(body, &pipeline); err != nil {
+			http.Error(w, "fixture request decode failed", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		recorded := httptest.NewRecorder()
+		f.serveHTTP(recorded, r)
+		fastInsert := len(pipeline.Requests) == 1 && pipeline.Requests[0].Type == "execute" &&
+			strings.Contains(strings.ToUpper(pipeline.Requests[0].Stmt.SQL), "INSERT INTO MESSAGES")
+		if fastInsert && armed.CompareAndSwap(true, false) {
+			changed.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{`)
+			return
+		}
+		for key, values := range recorded.Header() {
+			w.Header()[key] = values
+		}
+		w.WriteHeader(recorded.Code)
+		_, _ = w.Write(recorded.Body.Bytes())
+	}))
+	defer proxy.Close()
+	f.dsn = "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0"
+	e := f.openEngine(t, true)
+	ctx := context.Background()
+	if err := e.CreateQueue(ctx, "fast-ack", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	before := f.snapshot()
+	armed.Store(true)
+	_, err := e.SendOne(ctx, "fast-ack", OutMessage{Body: []byte("once")})
+	var rows int
+	if readErr := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, "fast-ack").Scan(&rows); readErr != nil {
+		t.Fatal(readErr)
+	}
+	after := f.snapshot()
+	if changed.Load() != 1 || rows != 1 || after.MessageInserts-before.MessageInserts != 1 || after.Commits-before.Commits != 0 {
+		t.Fatalf("fast send acknowledgement control: changed=%d rows=%d inserts=%d commits=%d", changed.Load(), rows, after.MessageInserts-before.MessageInserts, after.Commits-before.Commits)
+	}
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("fast send malformed acknowledgement = %v; want ErrOutcomeUnknown", err)
 	}
 }
 
@@ -5393,7 +5457,12 @@ func TestHTTPHranaCommittedBodyReadFailureIsUnknown(t *testing.T) {
 	}
 	before := f.snapshot()
 	changed, cleanupClosed := failHTTPHranaAcknowledgementRead(t, "COMMIT", errors.New("fixture acknowledgement reader failed"))
-	_, err := e.Send(ctx, "commit-read-ack", OutMessage{Body: []byte("once")})
+	// Use Engine.Tx so this test continues exercising an explicit interactive
+	// COMMIT body-read failure now that single-message Send takes the 1-RTT path.
+	err := e.Tx(ctx, func(tx *EngineTx) error {
+		_, err := tx.SendOne("commit-read-ack", OutMessage{Body: []byte("once")})
+		return err
+	})
 	// The lost COMMIT baton is cleaned asynchronously. Before restoring the
 	// process HTTP client, observe that worker's delegated response close.
 	select {
@@ -6631,6 +6700,11 @@ func TestRemoteWriterBoundedQueueRejectsOverflow(t *testing.T) {
 	if err := e.CreateQueue(ctx, "q", QueueConfig{}); err != nil {
 		t.Fatal(err)
 	}
+	// Warm qcache so overflow rejection tests remoteWriter admission directly
+	// without issuing a cold route-lookup read first.
+	if _, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1}); err != nil {
+		t.Fatal(err)
+	}
 	e.db.writer.mu.Lock()
 	e.db.writer.maxWaiters = 2
 	e.db.writer.mu.Unlock()
@@ -6651,18 +6725,22 @@ func TestRemoteWriterBoundedQueueRejectsOverflow(t *testing.T) {
 	}()
 	<-holding
 
-	// Queue exactly 2 waiters to fill the bounded admission queue.
+	// Queue exactly 2 non-coalesced transaction waiters to fill the bounded admission queue.
 	w1Ctx, cancelW1 := context.WithCancel(ctx)
 	defer cancelW1()
 	w1Done := make(chan error, 1)
 	w2Done := make(chan error, 1)
 	go func() {
-		_, err := e.SendOne(w1Ctx, "q", OutMessage{Body: []byte("w1"), MessageID: "w1"})
-		w1Done <- err
+		w1Done <- e.Tx(w1Ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q", OutMessage{Body: []byte("w1"), MessageID: "w1"})
+			return err
+		})
 	}()
 	go func() {
-		_, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("w2"), MessageID: "w2"})
-		w2Done <- err
+		w2Done <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q", OutMessage{Body: []byte("w2"), MessageID: "w2"})
+			return err
+		})
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -8433,5 +8511,659 @@ func TestRemoteWriteGroupPipelineCancellationAndCloseSafety(t *testing.T) {
 	<-h3
 	if err := <-closeDone; err != nil {
 		t.Fatalf("e2.Close() failed: %v", err)
+	}
+}
+
+// TestRemoteSendConcurrencySublinearScaling enforces the non-linear concurrency
+// scaling requirement across all common remote SendOne workloads: within the
+// bounded pipeline window (C=16 at realistic WAN RTT with background maintenance
+// enabled), total wall time and write round trips must remain sub-linear rather
+// than scaling as O(N * RTT). Any path that silently falls back to serialized
+// interactive transactions will violate both the wall-time and HTTP-request gates.
+func TestRemoteSendConcurrencySublinearScaling(t *testing.T) {
+	const (
+		rtt        = 80 * time.Millisecond
+		conc       = 16
+		maxSublin  = 900 * time.Millisecond // linear 1-RTT floor is 16*80ms = 1,280ms; old 4-RTT was 5,120ms
+		maxWriteRq = 8                      // 1 lead + 1-2 coalesced pipelines (+ up to 4 bg read probes) << 16
+	)
+
+	runBurst := func(t *testing.T, f *sqliteHranaFixture, maxReqs int, wantZeroBegins bool, fn func(i int) error) (time.Duration, sqliteHranaStats, sqliteHranaStats) {
+		t.Helper()
+		f.delay.Store(int64(rtt))
+		defer f.delay.Store(0)
+		before := f.snapshot()
+		start := time.Now()
+		var wg sync.WaitGroup
+		errs := make(chan error, conc)
+		for i := 0; i < conc; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := fn(i); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		after := f.snapshot()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("burst member failed: %v", err)
+		}
+		if after.Busy != before.Busy || after.Rollbacks != before.Rollbacks {
+			t.Fatalf("burst hit busy=%d rollbacks=%d", after.Busy-before.Busy, after.Rollbacks-before.Rollbacks)
+		}
+		if wantZeroBegins && after.Begins != before.Begins {
+			t.Fatalf("burst opened %d interactive BEGINs, want 0 (escaped fast path)", after.Begins-before.Begins)
+		}
+		if maxReqs > 0 && after.Requests-before.Requests > maxReqs {
+			t.Fatalf("burst issued %d HTTP requests for C=%d, want <= %d (linear scaling regression)",
+				after.Requests-before.Requests, conc, maxReqs)
+		}
+		if elapsed > maxSublin {
+			t.Fatalf("burst C=%d @ %v RTT took %v, want <= %v (linear floor=%v)",
+				conc, rtt, elapsed, maxSublin, time.Duration(conc)*rtt)
+		}
+		t.Logf("sublinear C=%d @ %v RTT: wall=%v http_reqs=%d inserts=%d begins=%d batches=%d busy=%d",
+			conc, rtt, elapsed.Round(time.Millisecond),
+			after.Requests-before.Requests, after.MessageInserts-before.MessageInserts,
+			after.Begins-before.Begins, after.Batches-before.Batches, after.Busy-before.Busy)
+		return elapsed, before, after
+	}
+
+	t.Run("direct_group_fifo_with_props_and_ttl", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		if err := e.CreateQueue(ctx, "orders", QueueConfig{Ordering: OrderGroupFIFO, DefaultTTLMs: 60_000}); err != nil {
+			t.Fatal(err)
+		}
+		// Warm route once and drain.
+		if _, err := e.SendOne(ctx, "orders", OutMessage{GroupID: "w", Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, "orders", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+
+		runBurst(t, f, maxWriteRq, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "orders", OutMessage{
+				MessageID:  fmt.Sprintf("ord-%d", i),
+				GroupID:    fmt.Sprintf("g-%d", i%4),
+				Subject:    "order.created",
+				Properties: map[string]string{"region": "eu", "slot": strconv.Itoa(i)},
+				TTLMs:      30_000,
+				Body:       []byte(fmt.Sprintf("payload-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq <= 0 {
+				return fmt.Errorf("seq=%d", seq)
+			}
+			return nil
+		})
+		st, err := e.Stats(ctx, "orders")
+		if err != nil || st.Active != conc {
+			t.Fatalf("orders stats=%+v err=%v, want active=%d", st, err, conc)
+		}
+	})
+
+	t.Run("topic_multi_sub_broadcast_with_filters_body_json_and_ttl", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		// 4 subscriptions: 3 match every burst message (all + eu + high-value JSON),
+		// 1 does not match (ap). Also give sub_high a custom DefaultTTLMs + GroupFIFO.
+		if err := e.Subscribe(ctx, "events", "events.all", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "events", "events.eu", &Filter{Expr: `subject == "eu"`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "events", "events.high", &Filter{Expr: `body_json.amount >= 100 && properties["tier"] == "pro"`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.CreateQueue(ctx, "events.high", QueueConfig{Kind: "subscription", Ordering: OrderGroupFIFO, DefaultTTLMs: 15_000}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "events", "events.ap", &Filter{Expr: `subject == "ap"`}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Warm once and drain.
+		if _, err := e.SendOne(ctx, "events", OutMessage{
+			Subject:     "eu",
+			GroupID:     "g0",
+			ContentType: "application/json",
+			Properties:  map[string]string{"tier": "pro"},
+			Body:        []byte(`{"amount":200}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, sub := range []string{"events.all", "events.eu", "events.high"} {
+			if ms, err := e.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil || len(ms) != 1 {
+				t.Fatalf("drain warm %s: len=%d err=%v", sub, len(ms), err)
+			}
+		}
+
+		runBurst(t, f, maxWriteRq, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "events", OutMessage{
+				MessageID:   fmt.Sprintf("ev-%d", i),
+				Subject:     "eu",
+				GroupID:     fmt.Sprintf("grp-%d", i%4),
+				ContentType: "application/json",
+				Properties:  map[string]string{"tier": "pro"},
+				Body:        []byte(fmt.Sprintf(`{"amount":%d}`, 100+i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq <= 0 {
+				return fmt.Errorf("seq=%d", seq)
+			}
+			return nil
+		})
+		for _, sub := range []string{"events.all", "events.eu", "events.high"} {
+			st, err := e.Stats(ctx, sub)
+			if err != nil || st.Active != conc {
+				t.Fatalf("%s active=%d err=%v, want %d", sub, st.Active, err, conc)
+			}
+		}
+		if st, err := e.Stats(ctx, "events.ap"); err != nil || st.Total != 0 {
+			t.Fatalf("events.ap stats=%+v err=%v, want 0", st, err)
+		}
+	})
+
+	t.Run("topic_zero_match_stays_off_writer_and_parallel", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		if err := e.Subscribe(ctx, "alerts", "alerts.crit", &Filter{Expr: `subject == "critical"`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "alerts", "alerts.warn", &Filter{Expr: `subject == "warning"`}); err != nil {
+			t.Fatal(err)
+		}
+		// Warm cache with a 0-match publish.
+		if seq, err := e.SendOne(ctx, "alerts", OutMessage{Subject: "debug", Body: []byte("warm")}); err != nil || seq != 0 {
+			t.Fatalf("warm zero-match: seq=%d err=%v", seq, err)
+		}
+
+		_, before, after := runBurst(t, f, 0, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "alerts", OutMessage{
+				Subject: "info",
+				Body:    []byte(fmt.Sprintf("noop-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq != 0 {
+				return fmt.Errorf("zero-match returned seq=%d, want 0", seq)
+			}
+			return nil
+		})
+		if after.MessageInserts != before.MessageInserts || after.Batches != before.Batches {
+			t.Fatalf("zero-match burst wrote data: inserts=%d batches=%d",
+				after.MessageInserts-before.MessageInserts, after.Batches-before.Batches)
+		}
+	})
+
+	t.Run("dedup_queue_distinct_and_duplicate_sublinear", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		if err := e.CreateQueue(ctx, "dedup-q", QueueConfig{DedupWindowMs: 60_000}); err != nil {
+			t.Fatal(err)
+		}
+		// Warm route once.
+		if _, err := e.SendOne(ctx, "dedup-q", OutMessage{MessageID: "warm", Body: []byte("w")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, "dedup-q", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 16 distinct MessageIDs concurrently -> sublinear via pipelined transactional batches.
+		distinctSeqs := make([]int64, conc)
+		runBurst(t, f, maxWriteRq, false, func(i int) error {
+			seq, err := e.SendOne(ctx, "dedup-q", OutMessage{
+				MessageID: fmt.Sprintf("uniq-%d", i),
+				Body:      []byte(fmt.Sprintf("body-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			distinctSeqs[i] = seq
+			return nil
+		})
+		seen := make(map[int64]bool, conc)
+		for _, s := range distinctSeqs {
+			if s <= 0 || seen[s] {
+				t.Fatalf("distinct dedup seq invalid/duplicate: %v", distinctSeqs)
+			}
+			seen[s] = true
+		}
+
+		// 16 identical MessageIDs concurrently -> sublinear collapse to 1 row.
+		dupSeqs := make([]int64, conc)
+		runBurst(t, f, maxWriteRq, false, func(i int) error {
+			seq, err := e.SendOne(ctx, "dedup-q", OutMessage{
+				MessageID: "same-key",
+				Body:      []byte("identical-body"),
+			})
+			if err != nil {
+				return err
+			}
+			dupSeqs[i] = seq
+			return nil
+		})
+		for i := 1; i < conc; i++ {
+			if dupSeqs[i] != dupSeqs[0] || dupSeqs[0] <= 0 {
+				t.Fatalf("concurrent dedup did not collapse: %v", dupSeqs)
+			}
+		}
+		// Conflicting body on same-key returns ErrDedupConflict in 1 RTT.
+		if _, err := e.SendOne(ctx, "dedup-q", OutMessage{MessageID: "same-key", Body: []byte("different-body")}); !errors.Is(err, ErrDedupConflict) {
+			t.Fatalf("dedup conflict err=%v, want ErrDedupConflict", err)
+		}
+		if st, err := e.Stats(ctx, "dedup-q"); err != nil || st.Active != conc+1 {
+			t.Fatalf("dedup-q active=%d err=%v, want %d", st.Active, err, conc+1)
+		}
+	})
+
+	t.Run("cold_cache_topic_burst_sublinear", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		// Subscribe without sending ANY warm-up message (tcache is completely cold).
+		if err := e.Subscribe(ctx, "cold-topic", "cold.a", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "cold-topic", "cold.b", &Filter{Expr: `subject == "go"`}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Singleflight read-pool warm-up (1 RTT) + coalesced multi-sub INSERT pipeline (1-2 RTT).
+		runBurst(t, f, maxWriteRq+1, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "cold-topic", OutMessage{
+				MessageID: fmt.Sprintf("cold-%d", i),
+				Subject:   "go",
+				Body:      []byte(fmt.Sprintf("cold-body-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq <= 0 {
+				return fmt.Errorf("seq=%d", seq)
+			}
+			return nil
+		})
+		for _, sub := range []string{"cold.a", "cold.b"} {
+			if st, err := e.Stats(ctx, sub); err != nil || st.Active != conc {
+				t.Fatalf("cold %s active=%d err=%v, want %d", sub, st.Active, err, conc)
+			}
+		}
+	})
+}
+
+// TestRemoteHTTPHranaSemanticParity runs the core functional, filter, ordering,
+// TTL, dedup, scheduling, lifecycle, and settlement contracts on BOTH local
+// SQLite and remote HTTP Hrana (exercising all 1-RTT fast paths, multi-sub
+// fan-out, 0-match read fence, cold warm-up, and pipelined dedup) and verifies
+// identical caller-observable semantics across backends.
+func TestRemoteHTTPHranaSemanticParity(t *testing.T) {
+	type backendFactory func(t *testing.T, nowFn func() int64) (*Engine, func(sqlStmt string, args ...any) error)
+	backends := []struct {
+		name   string
+		remote bool
+		open   backendFactory
+	}{
+		{
+			name:   "local_sqlite",
+			remote: false,
+			open: func(t *testing.T, nowFn func() int64) (*Engine, func(string, ...any) error) {
+				t.Helper()
+				e, err := Open(context.Background(), Options{
+					DB:                "file:" + filepath.Join(t.TempDir(), "local.db"),
+					DisableBackground: true,
+					Now:               nowFn,
+					Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Close() })
+				return e, func(stmt string, args ...any) error {
+					_, err := e.db.exec(context.Background(), stmt, args...)
+					return err
+				}
+			},
+		},
+		{
+			name:   "remote_http_hrana",
+			remote: true,
+			open: func(t *testing.T, nowFn func() int64) (*Engine, func(string, ...any) error) {
+				t.Helper()
+				f := newSQLiteHranaFixture(t)
+				e, err := Open(context.Background(), Options{
+					DB:                      f.dsn,
+					DisableBackground:       true,
+					PreserveUnexpiredLeases: true,
+					Now:                     nowFn,
+					Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Close() })
+				if !e.db.isRemoteHTTP() {
+					t.Fatal("expected HTTP Hrana remote engine")
+				}
+				return e, func(stmt string, args ...any) error {
+					_, err := f.db.ExecContext(context.Background(), stmt, args...)
+					return err
+				}
+			},
+		},
+	}
+
+	for _, b := range backends {
+		b := b
+		t.Run(b.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			var clock atomic.Int64
+			clock.Store(1_700_000_000_000) // 2023-11-14T22:13:20Z (Second == 20)
+			e, rawExec := b.open(t, clock.Load)
+
+			// 1. All fields round-trip including embedded NULs, Unicode, empty & nil body.
+			if err := e.CreateQueue(ctx, "fields", QueueConfig{}); err != nil {
+				t.Fatal(err)
+			}
+			in := OutMessage{
+				Body:          []byte("body \x00\x01 \U0001f680 \u4e2d\u6587 \xff\xfe"),
+				MessageID:     "msg-123\x00tail",
+				GroupID:       "grp\x00A",
+				CorrelationID: "corr\x009",
+				ReplyTo:       "reply\x00q",
+				Subject:       "orders.eu\x00new",
+				ContentType:   "application/json",
+				Properties:    map[string]string{"tenant": "acme", "\u952e": "\u503c\U0001f680", "empty": ""},
+			}
+			if _, err := e.SendOne(ctx, "fields", in); err != nil {
+				t.Fatalf("send all fields: %v", err)
+			}
+			if _, err := e.SendOne(ctx, "fields", OutMessage{Body: nil}); err != nil {
+				t.Fatalf("send nil body: %v", err)
+			}
+			if _, err := e.SendOne(ctx, "fields", OutMessage{Body: []byte{}}); err != nil {
+				t.Fatalf("send empty body: %v", err)
+			}
+			got, err := e.Receive(ctx, "fields", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("recv fields: len=%d err=%v", len(got), err)
+			}
+			m := got[0]
+			if !bytes.Equal(m.Body, in.Body) || m.MessageID != in.MessageID || m.GroupID != in.GroupID ||
+				m.CorrelationID != in.CorrelationID || m.ReplyTo != in.ReplyTo || m.Subject != in.Subject ||
+				m.ContentType != in.ContentType || !reflect.DeepEqual(m.Properties, in.Properties) {
+				t.Fatalf("fields mismatch:\ngot  %+v\nwant %+v", m, in)
+			}
+			if err := e.Complete(ctx, "fields", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				em, err := e.Receive(ctx, "fields", ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete})
+				if err != nil || len(em) != 1 || len(em[0].Body) != 0 {
+					t.Fatalf("empty/nil body %d: got=%+v err=%v", i, em, err)
+				}
+			}
+
+			// 2. Multi-sub topic fan-out + complex filters (subject_parts, properties,
+			//    body_json, body_text, fail-closed bad JSON, 0-match no-op, re-subscribe,
+			//    external filter drift, and per-sub DefaultTTLMs).
+			if err := e.Subscribe(ctx, "orders", "orders.all", nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "orders", "orders.eu", &Filter{Expr: `len(subject_parts) >= 2 && subject_parts[1] == "eu"`}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "orders", "orders.big", &Filter{Expr: `body_json.amount > 100 && properties["vip"] == "true"`}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CreateQueue(ctx, "orders.big", QueueConfig{Kind: "subscription", DefaultTTLMs: 5_000}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "orders", "orders.text", &Filter{Expr: `body_text contains "URGENT"`}); err != nil {
+				t.Fatal(err)
+			}
+			// Matches orders.all, orders.eu, orders.big (3 subs at once!)
+			seqMulti, err := e.SendOne(ctx, "orders", OutMessage{
+				Subject:     "order.eu.created",
+				ContentType: "application/json",
+				Properties:  map[string]string{"vip": "true"},
+				Body:        []byte(`{"amount":250}`),
+			})
+			if err != nil || seqMulti <= 0 {
+				t.Fatalf("multi-sub send: seq=%d err=%v", seqMulti, err)
+			}
+			// Verify per-sub DefaultTTLMs ceiling applied to orders.big (5s) vs unlimited on orders.all (0).
+			allPeek, err := e.Peek(ctx, "orders.all", PeekOptions{Max: 5})
+			if err != nil || len(allPeek) != 1 || allPeek[0].ExpiresAtMs != 0 {
+				t.Fatalf("orders.all peek=%+v err=%v", allPeek, err)
+			}
+			bigPeek, err := e.Peek(ctx, "orders.big", PeekOptions{Max: 5})
+			if err != nil || len(bigPeek) != 1 || bigPeek[0].ExpiresAtMs != clock.Load()+5_000 {
+				t.Fatalf("orders.big peek=%+v want expires=%d err=%v", bigPeek, clock.Load()+5_000, err)
+			}
+			// SendOrder returns last matched sub's seq (sorted: orders.all < orders.big < orders.eu -> orders.eu).
+			euPeek, err := e.Peek(ctx, "orders.eu", PeekOptions{Max: 5})
+			if err != nil || len(euPeek) != 1 || euPeek[0].SeqNumber != seqMulti {
+				t.Fatalf("orders.eu peek=%+v want seq=%d err=%v", euPeek, seqMulti, err)
+			}
+			// Fail-closed bad JSON body must not route to orders.big, only orders.all + orders.text.
+			if _, err := e.SendOne(ctx, "orders", OutMessage{
+				Subject:     "order.us.created",
+				ContentType: "application/json",
+				Properties:  map[string]string{"vip": "true"},
+				Body:        []byte(`not-json URGENT`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := e.Stats(ctx, "orders.text"); err != nil || st.Active != 1 {
+				t.Fatalf("orders.text active=%d err=%v, want 1", st.Active, err)
+			}
+			if st, err := e.Stats(ctx, "orders.big"); err != nil || st.Active != 1 {
+				t.Fatalf("orders.big should fail-closed on bad JSON: active=%d err=%v", st.Active, err)
+			}
+			// Re-subscribe orders.all with narrow filter -> 0-match publish returns (0, nil).
+			if err := e.Subscribe(ctx, "orders", "orders.all", &Filter{Expr: `subject == "only-this"`}); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := e.SendOne(ctx, "orders", OutMessage{Subject: "unmatched", Body: []byte("drop")}); err != nil || seq != 0 {
+				t.Fatalf("zero-match publish: seq=%d err=%v, want 0/nil", seq, err)
+			}
+			// External filter drift on cached zero-match topic must be detected and routed.
+			if err := rawExec(`UPDATE subscriptions SET filter_json=NULL WHERE topic='orders' AND subscription='orders.all'`); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := e.SendOne(ctx, "orders", OutMessage{Subject: "after-drift", Body: []byte("caught")}); err != nil || seq <= 0 {
+				t.Fatalf("post-drift publish: seq=%d err=%v, want >0/nil", seq, err)
+			}
+
+			// 3. Time-dependent filter (enqueued_at / visible_at) + Schedule + Cancel.
+			if err := e.Subscribe(ctx, "timed", "timed.delayed", &Filter{Expr: `visible_at - enqueued_at >= minutes(5)`}); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := e.SendOne(ctx, "timed", OutMessage{Body: []byte("immediate")}); err != nil || seq != 0 {
+				t.Fatalf("immediate send against delay filter: seq=%d err=%v, want 0", seq, err)
+			}
+			schedAt := clock.Load() + (10 * time.Minute).Milliseconds()
+			schedSeq, err := e.Schedule(ctx, "timed", OutMessage{Body: []byte("delayed"), TTLMs: 30_000}, schedAt)
+			if err != nil || schedSeq <= 0 {
+				t.Fatalf("scheduled send against delay filter: seq=%d err=%v", schedSeq, err)
+			}
+			sp, err := e.Peek(ctx, "timed.delayed", PeekOptions{State: StateScheduled})
+			if err != nil || len(sp) != 1 || sp[0].VisibleAtMs != schedAt || sp[0].ExpiresAtMs != schedAt+30_000 {
+				t.Fatalf("scheduled peek=%+v err=%v", sp, err)
+			}
+			if err := e.Cancel(ctx, "timed.delayed", schedSeq); err != nil {
+				t.Fatalf("cancel scheduled: %v", err)
+			}
+
+			// 4. Ordering modes: GroupFIFO (required GroupID + per-group HOL) & StrictFIFO.
+			if err := e.CreateQueue(ctx, "gfifo", QueueConfig{Ordering: OrderGroupFIFO}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{Body: []byte("no-group")}); !errors.Is(err, ErrGroupRequired) {
+				t.Fatalf("missing group err=%v, want ErrGroupRequired", err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{GroupID: "A", Body: []byte("a1")}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{GroupID: "A", Body: []byte("a2")}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{GroupID: "B", Body: []byte("b1")}); err != nil {
+				t.Fatal(err)
+			}
+			g1, err := e.Receive(ctx, "gfifo", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(g1) != 1 || string(g1[0].Body) != "a1" {
+				t.Fatalf("gfifo 1st=%+v err=%v", g1, err)
+			}
+			// Group A is locked, so 2nd receive must skip a2 and deliver b1.
+			g2, err := e.Receive(ctx, "gfifo", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(g2) != 1 || string(g2[0].Body) != "b1" {
+				t.Fatalf("gfifo 2nd=%+v err=%v, want b1", g2, err)
+			}
+			// Complete a1 -> now a2 unlocks.
+			if err := e.Complete(ctx, "gfifo", g1[0].SeqNumber, g1[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+			g3, err := e.Receive(ctx, "gfifo", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(g3) != 1 || string(g3[0].Body) != "a2" {
+				t.Fatalf("gfifo 3rd=%+v err=%v, want a2", g3, err)
+			}
+
+			// 5. Dedup semantics (direct + topic): replay, conflict (SendOne vs 1-msg Send),
+			//    content-addressed empty MessageID, window expiry.
+			if err := e.CreateQueue(ctx, "dd", QueueConfig{DedupWindowMs: 10_000}); err != nil {
+				t.Fatal(err)
+			}
+			d1, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v1")})
+			if err != nil || d1 <= 0 {
+				t.Fatalf("dedup 1: %d %v", d1, err)
+			}
+			d2, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v1")})
+			if err != nil || d2 != d1 {
+				t.Fatalf("dedup replay: got=%d want=%d err=%v", d2, d1, err)
+			}
+			if _, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v2")}); !errors.Is(err, ErrDedupConflict) {
+				t.Fatalf("SendOne dedup conflict=%v, want ErrDedupConflict", err)
+			}
+			// 1-message batch Send must return ([]int64{0}, nil) on conflict, matching local contract.
+			batchSeqs, err := e.Send(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v2")})
+			if err != nil || len(batchSeqs) != 1 || batchSeqs[0] != 0 {
+				t.Fatalf("Send(1-msg) dedup conflict: seqs=%v err=%v, want [0]/nil", batchSeqs, err)
+			}
+			// Content-addressed empty MessageID dedup.
+			c1, err := e.SendOne(ctx, "dd", OutMessage{Body: []byte("same-content")})
+			if err != nil || c1 <= 0 {
+				t.Fatal(err)
+			}
+			c2, err := e.SendOne(ctx, "dd", OutMessage{Body: []byte("same-content")})
+			if err != nil || c2 != c1 {
+				t.Fatalf("content dedup: %d != %d err=%v", c2, c1, err)
+			}
+			// Dedup on a filtered topic subscription.
+			if err := e.Subscribe(ctx, "dd-topic", "dd-topic.sub", &Filter{Expr: `subject == "pay"`}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CreateQueue(ctx, "dd-topic.sub", QueueConfig{Kind: "subscription", DedupWindowMs: 10_000}); err != nil {
+				t.Fatal(err)
+			}
+			td1, err := e.SendOne(ctx, "dd-topic", OutMessage{Subject: "pay", MessageID: "tk1", Body: []byte("p1")})
+			if err != nil || td1 <= 0 {
+				t.Fatalf("topic dedup 1: %d %v", td1, err)
+			}
+			td2, err := e.SendOne(ctx, "dd-topic", OutMessage{Subject: "pay", MessageID: "tk1", Body: []byte("p1")})
+			if err != nil || td2 != td1 {
+				t.Fatalf("topic dedup replay: %d != %d err=%v", td2, td1, err)
+			}
+			if _, err := e.SendOne(ctx, "dd-topic", OutMessage{Subject: "pay", MessageID: "tk1", Body: []byte("p2")}); !errors.Is(err, ErrDedupConflict) {
+				t.Fatalf("topic dedup conflict=%v, want ErrDedupConflict", err)
+			}
+			// Advance past dedup window -> same key inserts a fresh row.
+			clock.Add(15_000)
+			d3, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v2")})
+			if err != nil || d3 <= d1 {
+				t.Fatalf("post-window dedup send: d3=%d d1=%d err=%v", d3, d1, err)
+			}
+
+			// 6. Fixed-lifetime subscription expiry mid-flight.
+			if err := e.SubscribeWithOptions(ctx, "ephem", "ephem.short", nil, SubscribeOptions{TTLMs: 5_000}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "ephem", "ephem.perm", nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "ephem", OutMessage{Body: []byte("before-exp")}); err != nil {
+				t.Fatal(err)
+			}
+			clock.Add(6_000)
+			if _, err := e.SendOne(ctx, "ephem", OutMessage{Body: []byte("after-exp")}); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := e.Stats(ctx, "ephem.perm"); err != nil || st.Active != 2 {
+				t.Fatalf("ephem.perm active=%d err=%v, want 2", st.Active, err)
+			}
+			if _, err := e.Stats(ctx, "ephem.short"); !errors.Is(err, ErrQueueNotFound) {
+				t.Fatalf("expired sub stats err=%v, want ErrQueueNotFound", err)
+			}
+
+			// 7. Settlement verbs + AttemptID replay + force delete race leaves 0 orphans.
+			if err := e.CreateQueue(ctx, "settle", QueueConfig{MaxDeliveryCount: 3}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "settle", OutMessage{Body: []byte("s1")}); err != nil {
+				t.Fatal(err)
+			}
+			r1, err := e.Receive(ctx, "settle", ReceiveOptions{MaxMessages: 1, AttemptID: "att-parity"})
+			if err != nil || len(r1) != 1 {
+				t.Fatalf("attempt recv: %+v %v", r1, err)
+			}
+			r2, err := e.Receive(ctx, "settle", ReceiveOptions{MaxMessages: 1, AttemptID: "att-parity"})
+			if err != nil || len(r2) != 1 || r2[0].LockToken != r1[0].LockToken || r2[0].DeliveryCount != r1[0].DeliveryCount {
+				t.Fatalf("attempt replay mismatch: %+v vs %+v (err=%v)", r2, r1, err)
+			}
+			if err := e.Defer(ctx, "settle", r1[0].SeqNumber, r1[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+			def, err := e.ReceiveDeferred(ctx, "settle", r1[0].SeqNumber)
+			if err != nil || len(def) != 1 {
+				t.Fatalf("receive deferred: %+v %v", def, err)
+			}
+			if err := e.Complete(ctx, "settle", def[0].SeqNumber, def[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Complete(ctx, "settle", def[0].SeqNumber, def[0].LockToken); err != nil {
+				t.Fatalf("idempotent complete replay: %v", err)
+			}
+		})
 	}
 }

@@ -146,3 +146,97 @@ func TestExecuteIndependentPipelineRejectsTruncatedAcknowledgement(t *testing.T)
 		t.Fatalf("truncated pipeline reply err=%v, want InvalidAcknowledgementError", err)
 	}
 }
+
+func TestExecuteIndependentPipelineBatchBusyClassification(t *testing.T) {
+	okEmpty := map[string]any{"cols": []any{}, "rows": []any{}, "affected_row_count": 0}
+	okSeq := map[string]any{
+		"cols":               []any{map[string]any{"name": "id", "decltype": "INTEGER"}},
+		"rows":               []any{[]any{map[string]any{"type": "integer", "value": "77"}}},
+		"affected_row_count": 1,
+		"last_insert_rowid":  "77",
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req hrana.PipelineRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(req.Requests) != 4 || req.Requests[0].Type != "batch" || req.Requests[1].Type != "batch" || req.Requests[2].Type != "batch" || req.Requests[3].Type != "close" {
+			t.Errorf("unexpected pipeline shape: %d", len(req.Requests))
+			http.Error(w, "bad shape", http.StatusBadRequest)
+			return
+		}
+		resp := map[string]any{
+			"baton":    nil,
+			"base_url": nil,
+			"results": []any{
+				// Batch 0: BEGIN + INSERT + COMMIT all ok; conditional ROLLBACK skipped.
+				map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "batch",
+						"result": map[string]any{
+							"step_results": []any{okEmpty, okSeq, okEmpty, nil},
+							"step_errors":  []any{nil, nil, nil, nil},
+						},
+					},
+				},
+				// Batch 1: BEGIN ok, INSERT SQLITE_BUSY, COMMIT skipped, ROLLBACK ok -> definite retryable SQLITE_BUSY.
+				map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "batch",
+						"result": map[string]any{
+							"step_results": []any{okEmpty, nil, nil, okEmpty},
+							"step_errors":  []any{nil, map[string]any{"message": "database is locked", "code": "SQLITE_BUSY"}, nil, nil},
+						},
+					},
+				},
+				// Batch 2: BEGIN ok, INSERT ok, COMMIT SQLITE_BUSY, ROLLBACK failed -> NOT typed retryable SQLITE_BUSY.
+				map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "batch",
+						"result": map[string]any{
+							"step_results": []any{okEmpty, okSeq, nil, nil},
+							"step_errors":  []any{nil, nil, map[string]any{"message": "database is locked", "code": "SQLITE_BUSY"}, map[string]any{"message": "rollback failed", "code": "SQLITE_ERROR"}},
+						},
+					},
+				},
+				map[string]any{"type": "ok", "response": map[string]any{"type": "close"}},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	raw := Connect(srv.URL, "", "", false, "", NewCleanupManager())
+	defer raw.Close()
+	exec := raw.(PipelineExecutor)
+
+	txBatch := []PipelineStmt{
+		{SQL: "BEGIN"},
+		{SQL: "INSERT INTO messages VALUES (?)", Args: []any{"x"}, WantRows: true},
+		{SQL: "COMMIT"},
+	}
+	res, err := exec.ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{Batch: txBatch},
+		{Batch: txBatch},
+		{Batch: txBatch},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteIndependentPipeline batch failed: %v", err)
+	}
+	if res[0].Err != nil || len(res[0].BatchRows) != 3 || len(res[0].BatchRows[1]) != 1 || res[0].BatchRows[1][0][0] != int64(77) {
+		t.Fatalf("batch 0 = %+v, want seq 77", res[0])
+	}
+	var coded interface{ Code() int }
+	if res[1].Err == nil || !errors.As(res[1].Err, &coded) || coded.Code() != 5 {
+		t.Fatalf("batch 1 err = %v, want typed SQLITE_BUSY (code 5)", res[1].Err)
+	}
+	var coded2 interface{ Code() int }
+	if res[2].Err == nil || errors.As(res[2].Err, &coded2) {
+		t.Fatalf("batch 2 err = %v, want untyped non-retryable error when ROLLBACK failed", res[2].Err)
+	}
+}

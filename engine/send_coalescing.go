@@ -20,27 +20,29 @@ type sendCoalesceOutcome uint8
 
 const (
 	sendCoalesceSkipped      sendCoalesceOutcome = iota // did not join a group; run direct 1-RTT fast path
-	sendCoalesceDone                                    // committed (seq > 0) or definite error / ErrOutcomeUnknown
+	sendCoalesceDone                                    // committed (seq > 0), dedup conflict, or definite error / ErrOutcomeUnknown
 	sendCoalesceFallbackToTx                            // fence miss or stale plan; fall back directly to inTx
 )
 
 type sendMemberResult struct {
 	outcome    sendCoalesceOutcome
 	seq        int64
+	conflict   bool
 	err        error
 	invalidate bool
 }
 
-// sendGroup collects compatible remote 1-RTT fenced SendOne callers that are
+// sendGroup collects compatible remote 1-RTT fenced SendOne callers (direct,
+// single/multi-subscription topic fan-out, and dedup-enabled sends) that are
 // already waiting behind an active remoteWriter, and dispatches them as
-// independent auto-commit statements inside one Hrana HTTP /v2/pipeline POST.
+// independent operations inside one Hrana HTTP /v2/pipeline POST.
 //
 // Invariants mirror renewalGroup:
 //   - Zero delay when remoteWriter is idle (caller keeps synchronous 1-RTT path).
 //   - Bounded groups (<=2), items (<=64), and payload bytes (<=1 MiB).
 //   - Pre-dispatch cancellation prunes the caller before SQL is issued and
 //     returns exact ctx.Err(); post-dispatch cancellation returns ErrOutcomeUnknown.
-//   - Independent auto-commit statements: one caller's SQL error or zero-row
+//   - Independent operations: one caller's SQL error, dedup conflict, or zero-row
 //     fence miss never rolls back sibling callers in the same pipeline.
 //   - Independent Close owner tracked via db.inFlight outlives canceled callers.
 type sendGroup struct {
@@ -77,39 +79,46 @@ func sendMergeSize(plan *sendOneFastPlan) (int, bool) {
 	n := 512 + 2*len(plan.body) + 2*len(plan.props.String) +
 		2*(len(plan.routeName)+len(plan.targetQueue)+len(plan.msg.MessageID)+
 			len(plan.msg.CorrelationID)+len(plan.msg.ReplyTo)+len(plan.msg.GroupID)+
-			len(plan.msg.ContentType)+len(plan.msg.Subject)+len(plan.filterJSON)) +
-		64*len(plan.roster)
+			len(plan.msg.ContentType)+len(plan.msg.Subject)+len(plan.dedupKey)+len(plan.dedupHash)) +
+		192*len(plan.roster) + 128*len(plan.matched)
+	for i := range plan.roster {
+		n += 2 * (len(plan.roster[i].name) + len(plan.roster[i].filterJSON))
+	}
+	if plan.dedup {
+		// Transactional batch duplicates roster fence in insert + lookup steps.
+		n += 1024 + 192*len(plan.roster)
+	}
 	if n > maxSendPipelineBytes {
 		return 0, false
 	}
 	return n, true
 }
 
-func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (int64, sendCoalesceOutcome, error) {
+func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (int64, bool, sendCoalesceOutcome, error) {
 	d := e.db
 	if !d.isRemoteHTTP() {
-		return 0, sendCoalesceSkipped, nil
+		return 0, false, sendCoalesceSkipped, nil
 	}
 	size, eligible := sendMergeSize(plan)
 	if !eligible {
-		return 0, sendCoalesceSkipped, nil
+		return 0, false, sendCoalesceSkipped, nil
 	}
 	// Match Close admission lock order: closeMu -> writer.mu.
 	d.closeMu.Lock()
 	if d.closing {
 		d.closeMu.Unlock()
-		return 0, sendCoalesceSkipped, nil // direct path records ErrClosed cleanly
+		return 0, false, sendCoalesceSkipped, nil // direct path records ErrClosed cleanly
 	}
 	if err := ctx.Err(); err != nil {
 		d.closeMu.Unlock()
-		return 0, sendCoalesceSkipped, err // direct path records cancellation cleanly
+		return 0, false, sendCoalesceSkipped, err // direct path records cancellation cleanly
 	}
 	w := &d.writer
 	w.mu.Lock()
 	if w.closed || (!w.held && w.waiters == 0) {
 		w.mu.Unlock()
 		d.closeMu.Unlock()
-		return 0, sendCoalesceSkipped, nil // idle writer runs immediately with zero delay
+		return 0, false, sendCoalesceSkipped, nil // idle writer runs immediately with zero delay
 	}
 	var g *sendGroup
 	if tail := w.normal.Back(); tail != nil {
@@ -125,7 +134,7 @@ func (e *Engine) coalesceFastSend(ctx context.Context, plan *sendOneFastPlan) (i
 		if w.sendGroups >= maxPendingSendGroups || w.waiters >= w.waiterLimitLocked() {
 			w.mu.Unlock()
 			d.closeMu.Unlock()
-			return 0, sendCoalesceSkipped, nil // direct path handles FIFO fallback or ErrUnavailable
+			return 0, false, sendCoalesceSkipped, nil // direct path handles FIFO fallback or ErrUnavailable
 		}
 		groupCtx, attempt := startStorage(context.Background(), "write")
 		groupCtx, cancel := context.WithCancel(groupCtx)
@@ -172,7 +181,7 @@ func (g *sendGroup) leaveLocked(m *sendMember) bool {
 	return !live
 }
 
-func (g *sendGroup) wait(m *sendMember) (seq int64, outcome sendCoalesceOutcome, resultErr error) {
+func (g *sendGroup) wait(m *sendMember) (seq int64, conflict bool, outcome sendCoalesceOutcome, resultErr error) {
 	resultErr = fmt.Errorf("%w: send caller exited before completion", ErrOutcomeUnknown)
 	defer func() {
 		w := &g.e.db.writer
@@ -210,23 +219,23 @@ func (g *sendGroup) wait(m *sendMember) (seq int64, outcome sendCoalesceOutcome,
 		if !dispatched {
 			// leaveLocked ran before prepareDispatch marked dispatched: guaranteed
 			// no SQL was ever issued for this caller.
-			return 0, sendCoalesceDone, m.ctx.Err()
+			return 0, false, sendCoalesceDone, m.ctx.Err()
 		}
-		return 0, sendCoalesceDone, fmt.Errorf("%w: remote send interrupted before acknowledgement", ErrOutcomeUnknown)
+		return 0, false, sendCoalesceDone, fmt.Errorf("%w: remote send interrupted before acknowledgement", ErrOutcomeUnknown)
 	}
 	if !dispatched && m.ctx.Err() != nil {
-		return 0, sendCoalesceDone, m.ctx.Err()
+		return 0, false, sendCoalesceDone, m.ctx.Err()
 	}
 	if res.invalidate {
 		g.e.invalidateTopology(m.plan.routeName)
 	}
 	if res.outcome == sendCoalesceSkipped {
-		return 0, sendCoalesceSkipped, nil
+		return 0, false, sendCoalesceSkipped, nil
 	}
 	if res.outcome == sendCoalesceFallbackToTx {
-		return 0, sendCoalesceFallbackToTx, nil
+		return 0, false, sendCoalesceFallbackToTx, nil
 	}
-	return res.seq, sendCoalesceDone, res.err
+	return res.seq, res.conflict, sendCoalesceDone, res.err
 }
 
 func (g *sendGroup) run() {
@@ -245,6 +254,31 @@ func (g *sendGroup) run() {
 		g.execute(results)
 		returned = true
 	}()
+}
+
+func pipelineRowQueueName(v any) (string, bool) {
+	switch q := v.(type) {
+	case []byte:
+		return string(q), true
+	case string:
+		return q, true
+	default:
+		return "", false
+	}
+}
+
+func pipelineRowNullableString(v any) (string, bool, bool) {
+	if v == nil {
+		return "", false, true
+	}
+	switch s := v.(type) {
+	case string:
+		return s, true, true
+	case []byte:
+		return string(s), true, true
+	default:
+		return "", false, false
+	}
 }
 
 func (g *sendGroup) execute(results map[*sendMember]sendMemberResult) {
@@ -281,18 +315,14 @@ func (g *sendGroup) execute(results map[*sendMember]sendMemberResult) {
 		if !m.active || m.ctx.Err() != nil {
 			continue
 		}
-		args, valid := m.plan.buildArgs(now)
+		stmt, valid := m.plan.buildPipelineStmt(now)
 		if !valid {
 			results[m] = sendMemberResult{outcome: sendCoalesceFallbackToTx, invalidate: true}
 			continue
 		}
 		m.dispatched = true
 		batchMembers = append(batchMembers, m)
-		stmts = append(stmts, libsqlcompat.PipelineStmt{
-			SQL:      m.plan.query(),
-			Args:     args,
-			WantRows: true,
-		})
+		stmts = append(stmts, stmt)
 	}
 	if len(stmts) == 0 {
 		w.mu.Unlock()
@@ -343,18 +373,32 @@ func (g *sendGroup) execute(results map[*sendMember]sendMemberResult) {
 
 	var notifyQueues []string
 	notifySeen := make(map[string]struct{})
+	addNotify := func(q string) {
+		if _, ok := notifySeen[q]; !ok {
+			notifySeen[q] = struct{}{}
+			notifyQueues = append(notifyQueues, q)
+		}
+	}
 	for i, m := range batchMembers {
 		sr := stepResults[i]
 		if sr.Err != nil {
 			if d.retryableWrite(sr.Err) {
-				// Definite non-commit on this single auto-commit statement; let
-				// the direct single-op path run its jittered retry loop.
+				// Definite non-commit on this independent operation; let the
+				// direct single-op path run its jittered retry loop.
 				results[m] = sendMemberResult{outcome: sendCoalesceSkipped}
 			} else if remoteWriteMayHaveCommitted(sr.Err) {
 				results[m] = sendMemberResult{outcome: sendCoalesceDone, err: unknownRemoteWrite(sr.Err)}
 			} else {
 				results[m] = sendMemberResult{outcome: sendCoalesceDone, err: sr.Err}
 			}
+			continue
+		}
+		if m.plan.dedup {
+			results[m] = g.applyPipelinedDedupResult(m, sr, addNotify)
+			continue
+		}
+		if m.plan.fanout {
+			results[m] = g.applyPipelinedTopicResult(m, sr, addNotify)
 			continue
 		}
 		if len(sr.Rows) == 0 {
@@ -382,16 +426,120 @@ func (g *sendGroup) execute(results map[*sendMember]sendMemberResult) {
 			g.e.recordMessage(m.plan.targetQueue, "scheduled", 1, m.epoch)
 		}
 		if m.plan.forced == StateActive {
-			if _, ok := notifySeen[m.plan.targetQueue]; !ok {
-				notifySeen[m.plan.targetQueue] = struct{}{}
-				notifyQueues = append(notifyQueues, m.plan.targetQueue)
-			}
+			addNotify(m.plan.targetQueue)
 		}
 		results[m] = sendMemberResult{outcome: sendCoalesceDone, seq: seq}
 	}
 	for _, q := range notifyQueues {
 		g.e.note.notify(q)
 	}
+}
+
+func (g *sendGroup) applyPipelinedTopicResult(m *sendMember, sr libsqlcompat.PipelineStepResult, addNotify func(string)) sendMemberResult {
+	if len(sr.Rows) == 0 {
+		return sendMemberResult{outcome: sendCoalesceFallbackToTx, invalidate: true}
+	}
+	if len(sr.Rows) != len(m.plan.matched) {
+		return sendMemberResult{
+			outcome: sendCoalesceDone,
+			err:     unknownRemoteWrite(fmt.Errorf("mqlite: pipelined topic send returned %d rows, want %d", len(sr.Rows), len(m.plan.matched))),
+		}
+	}
+	wantLast := m.plan.matched[len(m.plan.matched)-1].name
+	var lastSeq int64
+	for _, row := range sr.Rows {
+		if len(row) != 2 {
+			return sendMemberResult{
+				outcome: sendCoalesceDone,
+				err:     unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined topic row width %d", len(row))),
+			}
+		}
+		seq, ok := row[0].(int64)
+		qName, qOK := pipelineRowQueueName(row[1])
+		if !ok || seq <= 0 || !qOK || qName == "" {
+			return sendMemberResult{
+				outcome: sendCoalesceDone,
+				err:     unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined topic row values")),
+			}
+		}
+		if qName == wantLast {
+			lastSeq = seq
+		}
+	}
+	if lastSeq <= 0 {
+		return sendMemberResult{
+			outcome: sendCoalesceDone,
+			err:     unknownRemoteWrite(fmt.Errorf("mqlite: pipelined topic send missing last target seq")),
+		}
+	}
+	for i := range m.plan.matched {
+		qName := m.plan.matched[i].name
+		g.e.recordMessage(qName, "enqueued", 1, m.epoch)
+		if m.plan.forced == StateScheduled {
+			g.e.recordMessage(qName, "scheduled", 1, m.epoch)
+		}
+		if m.plan.forced == StateActive {
+			addNotify(qName)
+		}
+	}
+	return sendMemberResult{outcome: sendCoalesceDone, seq: lastSeq}
+}
+
+func (g *sendGroup) applyPipelinedDedupResult(m *sendMember, sr libsqlcompat.PipelineStepResult, addNotify func(string)) sendMemberResult {
+	if len(sr.BatchRows) != 5 {
+		return sendMemberResult{
+			outcome: sendCoalesceDone,
+			err:     unknownRemoteWrite(fmt.Errorf("mqlite: pipelined dedup batch returned %d steps, want 5", len(sr.BatchRows))),
+		}
+	}
+	insertRows := sr.BatchRows[1]
+	if len(insertRows) > 0 {
+		if len(insertRows) != 1 || len(insertRows[0]) != 1 {
+			return sendMemberResult{
+				outcome: sendCoalesceDone,
+				err:     unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined dedup insert row shape")),
+			}
+		}
+		seq, ok := insertRows[0][0].(int64)
+		if !ok || seq <= 0 {
+			return sendMemberResult{
+				outcome: sendCoalesceDone,
+				err:     unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined dedup insert seq %T", insertRows[0][0])),
+			}
+		}
+		g.e.recordMessage(m.plan.targetQueue, "enqueued", 1, m.epoch)
+		if m.plan.forced == StateScheduled {
+			g.e.recordMessage(m.plan.targetQueue, "scheduled", 1, m.epoch)
+		}
+		if m.plan.forced == StateActive {
+			addNotify(m.plan.targetQueue)
+		}
+		return sendMemberResult{outcome: sendCoalesceDone, seq: seq}
+	}
+	lookupRows := sr.BatchRows[3]
+	if len(lookupRows) == 0 {
+		return sendMemberResult{outcome: sendCoalesceFallbackToTx, invalidate: true}
+	}
+	if len(lookupRows) != 1 || len(lookupRows[0]) != 2 {
+		return sendMemberResult{
+			outcome: sendCoalesceDone,
+			err:     unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined dedup lookup row shape")),
+		}
+	}
+	existSeq, ok := lookupRows[0][0].(int64)
+	existHash, hashValid, hashOK := pipelineRowNullableString(lookupRows[0][1])
+	if !ok || existSeq <= 0 || !hashOK {
+		return sendMemberResult{
+			outcome: sendCoalesceDone,
+			err:     unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined dedup lookup values")),
+		}
+	}
+	if hashValid && existHash != m.plan.dedupHash {
+		g.e.recordMessage(m.plan.targetQueue, "dedup_conflict", 1, m.epoch)
+		return sendMemberResult{outcome: sendCoalesceDone, conflict: true}
+	}
+	g.e.recordMessage(m.plan.targetQueue, "deduplicated", 1, m.epoch)
+	return sendMemberResult{outcome: sendCoalesceDone, seq: existSeq}
 }
 
 func (g *sendGroup) setUnsetResults(results map[*sendMember]sendMemberResult, res sendMemberResult) {
