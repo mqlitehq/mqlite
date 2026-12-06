@@ -29,6 +29,7 @@ type remoteWriter struct {
 	renew       list.List
 	background  list.List
 	renewGroups int // bounded short-lived owners of pending coalesced renewals
+	sendGroups  int // bounded short-lived owners of pending pipelined fast sends
 }
 
 const (
@@ -43,6 +44,7 @@ type remoteWriteWaiter struct {
 	element *list.Element
 	granted bool
 	renewal *renewalGroup // nil for ordinary caller-owned attempts
+	send    *sendGroup    // nil for non-pipelined writes
 }
 
 type leaseWritePriorityKey struct{}
@@ -226,6 +228,9 @@ func (w *remoteWriter) releaseLocked() {
 	p.granted = true
 	if p.renewal != nil {
 		p.renewal.sealed = true // membership cannot grow after this grant
+	}
+	if p.send != nil {
+		p.send.sealed = true // membership cannot grow after this grant
 	}
 	w.held = true
 	close(p.ready)

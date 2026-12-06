@@ -252,10 +252,17 @@ func (e *Engine) trySendOneFastRemote(ctx context.Context, name string, m OutMes
 	if !ok {
 		return 0, false, nil
 	}
+	seq, outcome, err := e.coalesceFastSend(ctx, plan)
+	switch outcome {
+	case sendCoalesceDone:
+		return seq, true, err
+	case sendCoalesceFallbackToTx:
+		return 0, false, nil
+	}
 	epoch := e.observationEpoch()
-	var seq int64
 	var skipped bool
-	err := e.db.queryFreshWrite(ctx, plan.query(), func() []any {
+	seq = 0
+	err = e.db.queryFreshWrite(ctx, plan.query(), func() []any {
 		seq = 0
 		skipped = false
 		args, valid := plan.buildArgs(e.now())

@@ -7819,3 +7819,619 @@ func TestRemoteCompleteFastPathAndIdempotentReplay(t *testing.T) {
 		t.Fatalf("wrong token wrote %d spurious receipt rows, want 0", receiptCount)
 	}
 }
+
+func TestRemoteWriteGroupPipelineBatchesConcurrentSends(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, false) // background maintenance enabled
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	topics := []string{"cmd-a", "cmd-b", "cmd-c"}
+	regions := []string{"us", "eu", "ap"}
+	for _, topic := range topics {
+		for _, r := range regions {
+			if err := e.Subscribe(ctx, topic, topic+"."+r, &Filter{Expr: fmt.Sprintf("subject == '%s'", r)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Warm route cache with 1 message and drain it.
+		if _, err := e.SendOne(ctx, topic, OutMessage{Subject: "us", Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if ms, err := e.Receive(ctx, topic+".us", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil || len(ms) != 1 {
+			t.Fatalf("drain warm %s.us: len=%d err=%v", topic, len(ms), err)
+		}
+	}
+	if err := e.CreateQueue(ctx, "direct-q", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "direct-q", OutMessage{Body: []byte("warm")}); err != nil {
+		t.Fatal(err)
+	}
+	if ms, err := e.Receive(ctx, "direct-q", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil || len(ms) != 1 {
+		t.Fatalf("drain warm direct-q: len=%d err=%v", len(ms), err)
+	}
+
+	// Simulate realistic 200ms WAN RTT to Turso.
+	f.delay.Store(int64(200 * time.Millisecond))
+	before := f.snapshot()
+	start := time.Now()
+
+	const directN = 9
+	const totalN = 9 + directN
+	var wg sync.WaitGroup
+	errs := make(chan error, totalN)
+	seqs := make(chan int64, totalN)
+	wantIDs := make(map[string]bool, totalN)
+
+	// Launch 9 concurrent topic sends + 9 concurrent direct queue sends at once.
+	for _, topic := range topics {
+		for _, region := range regions {
+			topic, region := topic, region
+			id := fmt.Sprintf("topic-%s-%s", topic, region)
+			wantIDs[id] = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				seq, err := e.SendOne(ctx, topic, OutMessage{
+					MessageID: id,
+					Subject:   region,
+					Body:      []byte("payload-" + id),
+				})
+				if err != nil {
+					errs <- fmt.Errorf("%s: %w", id, err)
+					return
+				}
+				seqs <- seq
+			}()
+		}
+	}
+	for i := 0; i < directN; i++ {
+		id := fmt.Sprintf("direct-%d", i)
+		wantIDs[id] = true
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seq, err := e.SendOne(ctx, "direct-q", OutMessage{
+				MessageID: id,
+				Body:      []byte("payload-" + id),
+			})
+			if err != nil {
+				errs <- fmt.Errorf("%s: %w", id, err)
+				return
+			}
+			seqs <- seq
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	afterSend := f.snapshot()
+	close(errs)
+	close(seqs)
+
+	for err := range errs {
+		t.Fatalf("pipelined SendOne failed: %v", err)
+	}
+	seenSeqs := make(map[int64]bool, totalN)
+	for seq := range seqs {
+		if seq <= 0 || seenSeqs[seq] {
+			t.Fatalf("invalid or duplicate seq=%d", seq)
+		}
+		seenSeqs[seq] = true
+	}
+	if len(seenSeqs) != totalN {
+		t.Fatalf("got %d seqs, want %d", len(seenSeqs), totalN)
+	}
+	// Caller 1 takes 1 RTT immediately; the remaining 17 coalesce into 1 pipeline
+	// POST (at most 2 pipeline groups if scheduling splits them). Even allowing
+	// concurrent background read probes, write statements must stay batched and
+	// wall time must be orders of magnitude below 18*200ms = 3.6s.
+	if afterSend.Busy != before.Busy || afterSend.Rollbacks != before.Rollbacks {
+		t.Fatalf("pipelined burst hit busy=%d rollbacks=%d", afterSend.Busy-before.Busy, afterSend.Rollbacks-before.Rollbacks)
+	}
+	if afterSend.Begins != before.Begins {
+		t.Fatalf("warm pipelined burst opened %d interactive transactions, want 0", afterSend.Begins-before.Begins)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("18 concurrent sends at 200ms RTT took %v, want <= 1.5s (expected ~2 RTTs / ~400ms)", elapsed)
+	}
+	t.Logf("18 concurrent sends @200ms RTT completed in %v (HTTP reqs=%d, inserts=%d, begins=%d, busy=%d)",
+		elapsed, afterSend.Requests-before.Requests, afterSend.MessageInserts-before.MessageInserts,
+		afterSend.Begins-before.Begins, afterSend.Busy-before.Busy)
+
+	// Drain and verify every single message identity without artificial delay.
+	f.delay.Store(0)
+	gotIDs := make(map[string]int, totalN)
+	for _, topic := range topics {
+		for _, region := range regions {
+			sub := topic + "." + region
+			ms, err := e.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4})
+			if err != nil || len(ms) != 1 {
+				t.Fatalf("receive %s: len=%d err=%v", sub, len(ms), err)
+			}
+			gotIDs[ms[0].MessageID]++
+			if err := e.Complete(ctx, sub, ms[0].SeqNumber, ms[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ms, err := e.Receive(ctx, "direct-q", ReceiveOptions{MaxMessages: directN + 2})
+	if err != nil || len(ms) != directN {
+		t.Fatalf("receive direct-q: len=%d err=%v", len(ms), err)
+	}
+	for _, m := range ms {
+		gotIDs[m.MessageID]++
+		if err := e.Complete(ctx, "direct-q", m.SeqNumber, m.LockToken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(gotIDs) != len(wantIDs) {
+		t.Fatalf("received %d unique ids, want %d", len(gotIDs), len(wantIDs))
+	}
+	for id := range wantIDs {
+		if gotIDs[id] != 1 {
+			t.Fatalf("message %q count=%d, want 1", id, gotIDs[id])
+		}
+	}
+}
+
+func TestRemoteWriteGroupPipelinePartialFallbackAndErrorIsolation(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, q := range []string{"q-hold", "q-live", "q-deleted"} {
+		if err := e.CreateQueue(ctx, q, QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Subscribe(ctx, "cmd", "cmd.us", &Filter{Expr: "subject == 'us'"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "cmd", OutMessage{Subject: "us", Body: []byte("warm")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Receive(ctx, "cmd.us", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Externally retire q-deleted while it remains cached as active in e.qcache/tcache,
+	// before starting the holder tx (which holds SQLite's write lock on f.db).
+	if _, err := f.db.ExecContext(ctx, `UPDATE queues SET lifecycle_state='deleting' WHERE name='q-deleted'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold remoteWriter with an open transaction so 3 callers coalesce into one sendGroup.
+	inserted, unblock := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
+	defer release()
+	f.mu.Lock()
+	f.insertHook = func() { once.Do(func() { close(inserted); <-unblock }) }
+	f.mu.Unlock()
+
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold")})
+			return err
+		})
+	}()
+	<-inserted
+
+	type sendRes struct {
+		seq int64
+		err error
+	}
+	resA, resB, resC := make(chan sendRes, 1), make(chan sendRes, 1), make(chan sendRes, 1)
+	go func() {
+		seq, err := e.SendOne(ctx, "q-live", OutMessage{Body: []byte("peer-a")})
+		resA <- sendRes{seq, err}
+	}()
+	go func() {
+		seq, err := e.SendOne(ctx, "q-deleted", OutMessage{Body: []byte("peer-b-gone")})
+		resB <- sendRes{seq, err}
+	}()
+	go func() {
+		seq, err := e.SendOne(ctx, "cmd", OutMessage{Subject: "us", Body: []byte("peer-c")})
+		resC <- sendRes{seq, err}
+	}()
+
+	// Wait until all 3 callers joined the pending sendGroup.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/3 callers joined sendGroup", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	release()
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+
+	a, b, c := <-resA, <-resB, <-resC
+	if a.err != nil || a.seq <= 0 {
+		t.Fatalf("peer A failed: %+v", a)
+	}
+	if !errors.Is(b.err, ErrQueueNotFound) {
+		t.Fatalf("peer B err=%v, want ErrQueueNotFound", b.err)
+	}
+	if c.err != nil || c.seq <= 0 {
+		t.Fatalf("peer C failed: %+v", c)
+	}
+
+	// Verify single-statement SQLITE_BUSY inside a pipeline retries ONLY the
+	// rejected statement without duplicating sibling commits.
+	inserted2, unblock2 := make(chan struct{}), make(chan struct{})
+	var once2, releaseOnce2 sync.Once
+	release2 := func() { releaseOnce2.Do(func() { close(unblock2) }) }
+	defer release2()
+	f.mu.Lock()
+	f.insertHook = func() { once2.Do(func() { close(inserted2); <-unblock2 }) }
+	f.mu.Unlock()
+
+	holder2 := make(chan error, 1)
+	go func() {
+		holder2 <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-2")})
+			return err
+		})
+	}()
+	<-inserted2
+
+	r1, r2 := make(chan sendRes, 1), make(chan sendRes, 1)
+	go func() {
+		seq, err := e.SendOne(ctx, "q-live", OutMessage{MessageID: "busy-peer-1", Body: []byte("b1")})
+		r1 <- sendRes{seq, err}
+	}()
+	go func() {
+		seq, err := e.SendOne(ctx, "q-live", OutMessage{MessageID: "busy-peer-2", Body: []byte("b2")})
+		r2 <- sendRes{seq, err}
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined busy test sendGroup", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	// Fail ONLY the first INSERT in the coalesced pipeline with SQLITE_BUSY.
+	f.failInsert.Store(true)
+	release2()
+	if err := <-holder2; err != nil {
+		t.Fatal(err)
+	}
+	got1, got2 := <-r1, <-r2
+	if got1.err != nil || got1.seq <= 0 || got2.err != nil || got2.seq <= 0 {
+		t.Fatalf("busy retry peers failed: got1=%+v got2=%+v", got1, got2)
+	}
+	ms, err := e.Receive(ctx, "q-live", ReceiveOptions{MaxMessages: 10})
+	if err != nil || len(ms) != 3 { // peer-a + busy-peer-1 + busy-peer-2
+		t.Fatalf("q-live count=%d (err=%v), want exactly 3 (no duplicate commit)", len(ms), err)
+	}
+}
+
+func TestRemoteWriteGroupPipelineCancellationAndCloseSafety(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, q := range []string{"q-hold", "q-cancel"} {
+		if err := e.CreateQueue(ctx, q, QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Pre-dispatch cancel: canceled caller is pruned and NEVER inserted.
+	inserted, unblock := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
+	defer release()
+	f.mu.Lock()
+	f.insertHook = func() { once.Do(func() { close(inserted); <-unblock }) }
+	f.mu.Unlock()
+
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold")})
+			return err
+		})
+	}()
+	<-inserted
+
+	c1Ctx, cancelC1 := context.WithCancel(ctx)
+	errC1, errC2 := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(c1Ctx, "q-cancel", OutMessage{Body: []byte("canceled-pre-dispatch")})
+		errC1 <- err
+	}()
+	go func() {
+		_, err := e.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("live-peer")})
+		errC2 <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined cancel group", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelC1()
+	if err := <-errC1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-dispatch cancel err=%v, want context.Canceled", err)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	release()
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errC2; err != nil {
+		t.Fatalf("live peer err=%v", err)
+	}
+	ms, err := e.Receive(ctx, "q-cancel", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete})
+	if err != nil || len(ms) != 1 || string(ms[0].Body) != "live-peer" {
+		t.Fatalf("q-cancel after pre-dispatch cancel: len=%d err=%v (want only live-peer)", len(ms), err)
+	}
+
+	// 1b. All-caller pre-dispatch cancel: zero SQL inserts sent for the abandoned group.
+	insAll, unbAll := make(chan struct{}), make(chan struct{})
+	var onceAll, relAllOnce sync.Once
+	relAll := func() { relAllOnce.Do(func() { close(unbAll) }) }
+	defer relAll()
+	f.mu.Lock()
+	f.insertHook = func() { onceAll.Do(func() { close(insAll); <-unbAll }) }
+	f.mu.Unlock()
+
+	hAll := make(chan error, 1)
+	go func() {
+		hAll <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-all")})
+			return err
+		})
+	}()
+	<-insAll
+
+	allCtx1, cancelAll1 := context.WithCancel(ctx)
+	allCtx2, cancelAll2 := context.WithCancel(ctx)
+	eAll1, eAll2 := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(allCtx1, "q-cancel", OutMessage{Body: []byte("drop-1")})
+		eAll1 <- err
+	}()
+	go func() {
+		_, err := e.SendOne(allCtx2, "q-cancel", OutMessage{Body: []byte("drop-2")})
+		eAll2 <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined all-cancel group", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	beforeAllCancel := f.snapshot()
+	cancelAll1()
+	cancelAll2()
+	if err := <-eAll1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("all-cancel caller 1 err=%v, want context.Canceled", err)
+	}
+	if err := <-eAll2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("all-cancel caller 2 err=%v, want context.Canceled", err)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	relAll()
+	if err := <-hAll; err != nil {
+		t.Fatal(err)
+	}
+	afterAllCancel := f.snapshot()
+	if afterAllCancel.MessageInserts != beforeAllCancel.MessageInserts {
+		t.Fatalf("all-canceled sendGroup still issued %d inserts, want 0",
+			afterAllCancel.MessageInserts-beforeAllCancel.MessageInserts)
+	}
+
+	// 2. Post-dispatch cancel: caller receives ErrOutcomeUnknown while live peer succeeds.
+	inserted2, unblock2 := make(chan struct{}), make(chan struct{})
+	var once2, releaseOnce2 sync.Once
+	release2 := func() { releaseOnce2.Do(func() { close(unblock2) }) }
+	defer release2()
+	f.mu.Lock()
+	f.insertHook = func() { once2.Do(func() { close(inserted2); <-unblock2 }) }
+	f.mu.Unlock()
+
+	holder2 := make(chan error, 1)
+	go func() {
+		holder2 <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-2")})
+			return err
+		})
+	}()
+	<-inserted2
+
+	cPostCtx, cancelPost := context.WithCancel(ctx)
+	errPost, errPeer := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(cPostCtx, "q-cancel", OutMessage{Body: []byte("post-dispatch-cancel")})
+		errPost <- err
+	}()
+	go func() {
+		_, err := e.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("post-dispatch-live")})
+		errPeer <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined post-dispatch cancel group", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Hook the pipeline's first insert so we know HTTP is in flight, then cancel cPostCtx.
+	pipeInFlight, unblockPipe := make(chan struct{}), make(chan struct{})
+	var oncePipe, releasePipeOnce sync.Once
+	releasePipe := func() { releasePipeOnce.Do(func() { close(unblockPipe) }) }
+	defer releasePipe()
+	f.mu.Lock()
+	f.insertHook = func() { oncePipe.Do(func() { close(pipeInFlight); <-unblockPipe }) }
+	f.mu.Unlock()
+	release2()
+	if err := <-holder2; err != nil {
+		t.Fatal(err)
+	}
+	<-pipeInFlight
+	cancelPost()
+	if err := <-errPost; !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("post-dispatch cancel err=%v, want ErrOutcomeUnknown", err)
+	}
+	releasePipe()
+	if err := <-errPeer; err != nil {
+		t.Fatalf("live peer after sibling post-dispatch cancel err=%v", err)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+
+	// 3. Close while a sendGroup is waiting returns ErrClosed cleanly without hanging.
+	e2, err := Open(ctx, Options{DB: f.dsn, DisableBackground: true, PreserveUnexpiredLeases: true,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e2.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("warm-e2")}); err != nil {
+		t.Fatal(err)
+	}
+	ins3, unb3 := make(chan struct{}), make(chan struct{})
+	var once3, rel3Once sync.Once
+	rel3 := func() { rel3Once.Do(func() { close(unb3) }) }
+	defer rel3()
+	f.mu.Lock()
+	f.insertHook = func() { once3.Do(func() { close(ins3); <-unb3 }) }
+	f.mu.Unlock()
+
+	h3 := make(chan error, 1)
+	go func() {
+		h3 <- e2.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-3")})
+			return err
+		})
+	}()
+	<-ins3
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := e2.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("close-waiter")})
+		waiterErr <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e2.db.writer.mu.Lock()
+		hasSG := e2.db.writer.sendGroups > 0
+		e2.db.writer.mu.Unlock()
+		if hasSG {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter did not create sendGroup")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- e2.Close() }()
+	select {
+	case err := <-waiterErr:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("sendGroup waiter on Close err=%v, want ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sendGroup waiter hung on Close")
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	rel3()
+	<-h3
+	if err := <-closeDone; err != nil {
+		t.Fatalf("e2.Close() failed: %v", err)
+	}
+}

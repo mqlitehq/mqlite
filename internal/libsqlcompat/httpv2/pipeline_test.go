@@ -1,0 +1,148 @@
+package hranaV2
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/mqlitehq/mqlite/internal/libsqlcompat/hrana"
+)
+
+func TestExecuteIndependentPipelinePartialErrorAndValidation(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var req hrana.PipelineRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(req.Requests) != 4 || req.Requests[3].Type != "close" {
+			t.Errorf("unexpected pipeline requests: %d last=%s", len(req.Requests), req.Requests[len(req.Requests)-1].Type)
+			http.Error(w, "bad request count", http.StatusBadRequest)
+			return
+		}
+		resp := map[string]any{
+			"baton":    nil,
+			"base_url": nil,
+			"results": []any{
+				map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "execute",
+						"result": map[string]any{
+							"cols":               []any{map[string]any{"name": "id", "decltype": "INTEGER"}},
+							"rows":               []any{[]any{map[string]any{"type": "integer", "value": "101"}}},
+							"affected_row_count": 1,
+							"last_insert_rowid":  "101",
+						},
+					},
+				},
+				map[string]any{
+					"type": "error",
+					"error": map[string]any{
+						"message": "database is locked",
+						"code":    "SQLITE_BUSY",
+					},
+				},
+				map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "execute",
+						"result": map[string]any{
+							"cols":               []any{map[string]any{"name": "id", "decltype": "INTEGER"}},
+							"rows":               []any{[]any{map[string]any{"type": "integer", "value": "102"}}},
+							"affected_row_count": 1,
+							"last_insert_rowid":  "102",
+						},
+					},
+				},
+				map[string]any{
+					"type":     "ok",
+					"response": map[string]any{"type": "close"},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	cm := NewCleanupManager()
+	raw := Connect(srv.URL, "", "", false, "", cm)
+	exec := raw.(PipelineExecutor)
+
+	res, err := exec.ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "INSERT INTO messages VALUES (?)", Args: []any{"a"}, WantRows: true},
+		{SQL: "INSERT INTO messages VALUES (?)", Args: []any{"b"}, WantRows: true},
+		{SQL: "INSERT INTO messages VALUES (?)", Args: []any{"c"}, WantRows: true},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteIndependentPipeline failed: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("HTTP requests=%d, want 1", got)
+	}
+	if len(res) != 3 {
+		t.Fatalf("len(res)=%d, want 3", len(res))
+	}
+	if res[0].Err != nil || len(res[0].Rows) != 1 || res[0].Rows[0][0] != int64(101) {
+		t.Fatalf("step 0=%+v, want seq 101", res[0])
+	}
+	var coded interface{ Code() int }
+	if res[1].Err == nil || !errors.As(res[1].Err, &coded) || coded.Code() != 5 {
+		t.Fatalf("step 1 err=%v, want typed SQLITE_BUSY (code 5)", res[1].Err)
+	}
+	if res[2].Err != nil || len(res[2].Rows) != 1 || res[2].Rows[0][0] != int64(102) {
+		t.Fatalf("step 2=%+v, want seq 102", res[2])
+	}
+	_ = raw.Close()
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("inline close emitted extra HTTP requests: got=%d want=1", got)
+	}
+	if stats := cm.Stats(); stats.Active != 0 || stats.Skipped != 0 {
+		t.Fatalf("inline close should not emit detached cleanup: stats=%+v", stats)
+	}
+}
+
+func TestExecuteIndependentPipelineRejectsTruncatedAcknowledgement(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"baton":    nil,
+			"base_url": nil,
+			"results": []any{
+				map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "execute",
+						"result": map[string]any{
+							"cols":               []any{},
+							"rows":               []any{},
+							"affected_row_count": 1,
+						},
+					},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	raw := Connect(srv.URL, "", "", false, "", NewCleanupManager())
+	defer raw.Close()
+	exec := raw.(PipelineExecutor)
+
+	_, err := exec.ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "INSERT INTO t VALUES (1)", WantRows: true},
+		{SQL: "INSERT INTO t VALUES (2)", WantRows: true},
+	})
+	var invalid *hrana.InvalidAcknowledgementError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("truncated pipeline reply err=%v, want InvalidAcknowledgementError", err)
+	}
+}

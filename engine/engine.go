@@ -321,12 +321,12 @@ func (e *Engine) CreateQueue(ctx context.Context, name string, cfg QueueConfig) 
 		return e.createQueueTx(ctx, tx, name, cfg, true, false, 0, now)
 	}); err != nil {
 		if errors.Is(err, ErrOutcomeUnknown) {
-			e.invalidateTopology(name)
+			e.invalidateQueue(name)
 			e.fenceUncertainObservation()
 		}
 		return err
 	}
-	e.invalidateTopology(name)
+	e.invalidateQueue(name)
 	return nil
 }
 
@@ -609,12 +609,12 @@ func (e *Engine) SubscribeWithOptions(ctx context.Context, topic, name string, f
 		return err
 	}); err != nil {
 		if errors.Is(err, ErrOutcomeUnknown) {
-			e.invalidateTopology(name)
+			e.invalidateTopicSubscription(topic, name)
 			e.fenceUncertainObservation()
 		}
 		return err
 	}
-	e.invalidateTopology(name)
+	e.invalidateTopicSubscription(topic, name)
 	// A re-subscribe may have changed the filter — drop any cached program so the
 	// next publish recompiles from the freshly stored expression.
 	e.invalidateFilter(name)
@@ -1050,6 +1050,29 @@ func (e *Engine) Compact(ctx context.Context, full bool) error {
 func (e *Engine) send(ctx context.Context, name string, ms []OutMessage, atMs int64, forced State) ([]int64, error) {
 	seqs, _, err := e.sendTracked(ctx, name, ms, atMs, forced)
 	return seqs, err
+}
+
+func (e *Engine) invalidateQueue(name string) {
+	e.qmu.Lock()
+	if name != "" {
+		delete(e.qcache, name)
+		delete(e.tcache, name)
+	}
+	e.qepoch++
+	e.qmu.Unlock()
+}
+
+func (e *Engine) invalidateTopicSubscription(topic, sub string) {
+	e.qmu.Lock()
+	if sub != "" {
+		delete(e.qcache, sub)
+		delete(e.tcache, sub)
+	}
+	if topic != "" {
+		delete(e.tcache, topic)
+	}
+	e.qepoch++
+	e.qmu.Unlock()
 }
 
 func (e *Engine) invalidateTopology(name string) {
