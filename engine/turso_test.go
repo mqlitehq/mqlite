@@ -1251,7 +1251,7 @@ func TestTursoConcurrentTopicFanout(t *testing.T) {
 	bAll := bTopic + ".all"
 	bEU := bTopic + ".eu"
 	bAP := bTopic + ".ap"
-	if err := ebg.Subscribe(ctx, bTopic, bAll, nil); err != nil {
+	if err := ebg.Subscribe(ctx, bTopic, bAll, &Filter{Expr: `subject == "eu" || subject == "ap"`}); err != nil {
 		t.Fatalf("subscribe %s: %v", bAll, err)
 	}
 	if err := ebg.Subscribe(ctx, bTopic, bEU, &Filter{Expr: `subject == "eu"`}); err != nil {
