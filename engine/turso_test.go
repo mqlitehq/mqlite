@@ -1423,6 +1423,45 @@ func TestTursoBatchSettle(t *testing.T) {
 	if m, err := e.Stats(ctx, q); err != nil || m.Total != 0 {
 		t.Fatalf("total=%d after settling the batch remotely, want 0 (err %v)", m.Total, err)
 	}
+
+	// Also exercise the 1-RTT fast batch Receive WITH AttemptID (count <= 16),
+	// idempotent AttemptID replay, RenewBatch, and CompleteBatch against real libSQL/Turso.
+	const fastN = 4
+	fastSeed := make([]OutMessage, fastN)
+	for i := range fastSeed {
+		fastSeed[i] = OutMessage{Body: []byte(fmt.Sprintf("fast-att-%d", i))}
+	}
+	if _, err := e.Send(ctx, q, fastSeed...); err != nil {
+		t.Fatalf("send fast batch: %v", err)
+	}
+	attID := fmt.Sprintf("turso-fast-batch-%d", time.Now().UnixNano())
+	fastMsgs, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: fastN, AttemptID: attID})
+	if err != nil || len(fastMsgs) != fastN {
+		t.Fatalf("fast batch Receive with AttemptID: got %d err=%v, want %d", len(fastMsgs), err, fastN)
+	}
+	fastReplay, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: fastN, AttemptID: attID})
+	if err != nil || len(fastReplay) != fastN {
+		t.Fatalf("fast batch AttemptID replay: got %d err=%v, want %d", len(fastReplay), err, fastN)
+	}
+	fastItems := make([]SettleItem, fastN)
+	for i := range fastMsgs {
+		if fastReplay[i].SeqNumber != fastMsgs[i].SeqNumber || fastReplay[i].LockToken != fastMsgs[i].LockToken {
+			t.Fatalf("fast batch AttemptID replay mismatch[%d]: got %+v want %+v", i, fastReplay[i], fastMsgs[i])
+		}
+		fastItems[i] = SettleItem{SeqNumber: fastMsgs[i].SeqNumber, LockToken: fastMsgs[i].LockToken}
+	}
+	if res, err := e.CompleteBatch(ctx, q, fastItems); err != nil {
+		t.Fatalf("CompleteBatch fast batch: %v", err)
+	} else {
+		for i, r := range res {
+			if !r.Ok {
+				t.Fatalf("CompleteBatch fast batch item %d not ok: %+v", i, r)
+			}
+		}
+	}
+	if m, err := e.Stats(ctx, q); err != nil || m.Total != 0 {
+		t.Fatalf("total=%d after fast AttemptID batch settle, want 0 (err %v)", m.Total, err)
+	}
 }
 
 // The performance soak is a deliberately opt-in, closed-loop test of the real

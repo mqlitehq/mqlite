@@ -179,19 +179,23 @@ func (p *receiveFastPlan) buildPipelineStmt(now int64) (libsqlcompat.PipelineStm
 			})
 		} else {
 			inPlaceholders := strings.TrimSuffix(strings.Repeat("?,", p.count), ",")
+			// Avoid bare HAVING without GROUP BY: libSQL/Turso's Rust sqlite3-parser
+			// rejects HAVING without GROUP BY. GROUP_CONCAT returns NULL on 0 rows,
+			// so filtering WHERE leases IS NOT NULL skips empty claims identically.
 			attemptSQL := `INSERT OR REPLACE INTO receive_attempts(queue,attempt_id,response,created_at,expires_at)
 				SELECT ?, ?,
-				       '{"version":1,"mode":0,"leases":[' ||
-				       GROUP_CONCAT('{"seq_number":' || id || ',"lock_token":"' || lock_token || '","locked_until_ms":' || locked_until || '}', ',') ||
-				       ']}',
+				       '{"version":1,"mode":0,"leases":[' || leases || ']}',
 				       ?, ?
 				  FROM (
-				    SELECT id, lock_token, locked_until
-				      FROM messages
-				     WHERE queue=? AND state='locked' AND lock_token IN (` + inPlaceholders + `)
-				     ORDER BY id ASC
+				    SELECT GROUP_CONCAT('{"seq_number":' || id || ',"lock_token":"' || lock_token || '","locked_until_ms":' || locked_until || '}', ',') AS leases
+				      FROM (
+				        SELECT id, lock_token, locked_until
+				          FROM messages
+				         WHERE queue=? AND state='locked' AND lock_token IN (` + inPlaceholders + `)
+				         ORDER BY id ASC
+				      )
 				  )
-				HAVING COUNT(*) > 0`
+				 WHERE leases IS NOT NULL`
 			attemptArgs := make([]any, 0, 5+p.count)
 			attemptArgs = append(attemptArgs, p.queue.name, p.attemptID, now, attemptExpires, p.queue.name)
 			for _, tok := range tokens {

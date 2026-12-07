@@ -1,6 +1,7 @@
 package mqlite
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mqlitehq/mqlite/engine"
+	"github.com/mqlitehq/mqlite/server"
 	"github.com/mqlitehq/mqlite/wire"
 )
 
@@ -2547,23 +2549,23 @@ func TestReceiverReplayInitialRenewalUsesMappedLeaseWatchdog(t *testing.T) {
 	}
 }
 
-// Complete must wait until an in-flight Renew has observed cancellation and
-// exited, avoiding a false post-completion lock_lost report.
+// Complete must wait until a healthy in-flight Renew has returned, avoiding a
+// false post-completion lock_lost report without discarding a valid renewal ACK.
 func TestReceiverJoinsRenewBeforeSettlement(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	renewStarted := make(chan struct{})
-	renewExited := make(chan struct{})
-	var once sync.Once
+	renewStarted, allowRenew, renewExited := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	f := &fakeSource{}
-	renew := func(ctx context.Context) error {
-		once.Do(func() { close(renewStarted) })
-		<-ctx.Done()
-		close(renewExited)
-		return ctx.Err()
+	f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+		close(renewStarted)
+		defer close(renewExited)
+		select {
+		case <-allowRenew:
+			return time.Now().Add(time.Hour), nil
+		case <-ctx.Done():
+			return time.Time{}, ctx.Err()
+		}
 	}
-	f.renewFn = renew
-	f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) { return time.Time{}, renew(ctx) }
 	settledBeforeJoin := false
 	f.completeFn = func(context.Context) error {
 		select {
@@ -2575,15 +2577,20 @@ func TestReceiverJoinsRenewBeforeSettlement(t *testing.T) {
 		return nil
 	}
 	f.batch = []*Message{{SequenceNumber: 1, LockedUntil: time.Now().Add(1300 * time.Millisecond), queue: "q", s: f}}
-	err := newReceiver(f, "q", []ReceiverOption{WithAutoRenew()}).Run(ctx, func(hctx context.Context, _ *Message) error {
-		select {
-		case <-renewStarted:
-			return nil
-		case <-hctx.Done():
-			return hctx.Err()
-		}
-	})
-	if !errors.Is(err, context.Canceled) {
+	done := make(chan error, 1)
+	go func() {
+		done <- newReceiver(f, "q", []ReceiverOption{WithAutoRenew()}).Run(ctx, func(context.Context, *Message) error { <-renewStarted; return nil })
+	}()
+	<-renewStarted
+	select {
+	case <-renewExited:
+		close(allowRenew)
+		<-done
+		t.Fatal("normal handoff canceled the healthy renewal")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(allowRenew)
+	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run = %v, want context.Canceled", err)
 	}
 	if settledBeforeJoin {
@@ -3673,5 +3680,2011 @@ func TestReceiveValidatesWholeDeliveryBatch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// ─── bounded settlement confirmation budget ───
+
+// settlementClock advances context deadlines and retry waits without depending
+// on scheduler timing or sleeping through multi-second remote confirmations.
+type settlementClock struct {
+	mu       sync.Mutex
+	now      time.Time
+	contexts []*settlementTestContext
+	timeouts []time.Duration
+}
+type settlementTestContext struct {
+	clock    *settlementClock
+	parent   context.Context
+	deadline time.Time
+	done     chan struct{}
+	err      error
+}
+
+func (c *settlementTestContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *settlementTestContext) Done() <-chan struct{}       { return c.done }
+func (c *settlementTestContext) Err() error {
+	c.clock.mu.Lock()
+	err := c.err
+	c.clock.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return c.parent.Err()
+}
+func (c *settlementTestContext) Value(key any) any { return c.parent.Value(key) }
+func (c *settlementClock) withTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	c.mu.Lock()
+	deadline := c.now.Add(d)
+	if limit, ok := parent.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	ctx := &settlementTestContext{clock: c, parent: parent, deadline: deadline, done: make(chan struct{})}
+	c.contexts = append(c.contexts, ctx)
+	c.timeouts = append(c.timeouts, d)
+	c.mu.Unlock()
+	return ctx, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if ctx.err == nil {
+			ctx.err = context.Canceled
+			close(ctx.done)
+		}
+	}
+}
+func (c *settlementClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	for _, ctx := range c.contexts {
+		if ctx.err == nil && !ctx.deadline.After(c.now) {
+			ctx.err = context.DeadlineExceeded
+			close(ctx.done)
+		}
+	}
+}
+func (c *settlementClock) time() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *settlementClock) wait(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := deadline.Sub(c.time()); remaining < d {
+			d = remaining
+		}
+	}
+	c.advance(d)
+	return ctx.Err() == nil
+}
+func useSettlementClock(r *Receiver) *settlementClock {
+	c := &settlementClock{now: time.Now()}
+	r.settlement.withTimeout = c.withTimeout
+	r.settlement.wait = c.wait
+	return c
+}
+
+type settlementIdentitySource struct {
+	*fakeSource
+	identities []string
+}
+
+func (s *settlementIdentitySource) complete(ctx context.Context, q string, seq int64, token string) error {
+	s.identities = append(s.identities, fmt.Sprintf("complete:%s:%d:%s", q, seq, token))
+	return s.fakeSource.complete(ctx, q, seq, token)
+}
+func (s *settlementIdentitySource) abandon(ctx context.Context, q string, seq int64, token string, delay int64) error {
+	s.identities = append(s.identities, fmt.Sprintf("abandon:%s:%d:%s:%d", q, seq, token, delay))
+	return s.fakeSource.abandon(ctx, q, seq, token, delay)
+}
+
+func TestReceiverSettlementSlowConfirmationBudget(t *testing.T) {
+	for _, operation := range []string{"complete", "abandon"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			f := &fakeSource{}
+			source := &settlementIdentitySource{fakeSource: f}
+			f.batch = []*Message{{SequenceNumber: 42, LockedUntil: time.Now().Add(time.Minute), queue: "q", lockToken: "same-token", s: source}}
+			observed, handlers, attempts, effects := 0, 0, 0, 0
+			r := newReceiver(source, "q", []ReceiverOption{WithErrorHandler(func(error) { observed++; cancel() })})
+			clock := useSettlementClock(r)
+			settle := func(callCtx context.Context) error {
+				attempts++
+				clock.advance(3 * time.Second)
+				if err := callCtx.Err(); err != nil {
+					return err
+				}
+				if attempts == 1 {
+					effects++
+					return io.EOF
+				} // committed; only the acknowledgement is lost
+				cancel()
+				return nil // exact receipt replay confirms the first effect
+			}
+			if operation == "complete" {
+				f.completeFn = settle
+			} else {
+				f.abandonFn = settle
+			}
+			err := r.Run(ctx, func(context.Context, *Message) error {
+				handlers++
+				if operation == "abandon" {
+					return errors.New("handler failure")
+				}
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) || observed != 0 || handlers != 1 || attempts != 2 || effects != 1 {
+				t.Fatalf("Run=%v observed=%d handlers=%d attempts=%d effects=%d", err, observed, handlers, attempts, effects)
+			}
+			if len(source.identities) != 2 || source.identities[0] != source.identities[1] {
+				t.Fatalf("settlement identity changed: %v", source.identities)
+			}
+			if len(clock.timeouts) != 3 || clock.timeouts[0] != 30*time.Second || clock.timeouts[1] != 15*time.Second || clock.timeouts[2] != 15*time.Second {
+				t.Fatalf("total/attempt budgets=%v, want 30s/15s/15s", clock.timeouts)
+			}
+			for _, ctx := range clock.contexts {
+				if ctx.Err() == nil {
+					t.Error("confirmation context timer was not released")
+				}
+			}
+		})
+	}
+}
+
+// A committed operation can take longer than five seconds to return, and its
+// exact receipt replay can be slow too. Reserve half of the total window per
+// attempt rather than canceling every otherwise healthy slow request.
+func TestReceiverSettlementSlowAttemptHeadroom(t *testing.T) {
+	for _, operation := range []string{"complete", "abandon"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			f := &fakeSource{}
+			source := &settlementIdentitySource{fakeSource: f}
+			f.batch = []*Message{{SequenceNumber: 42, LockedUntil: time.Now().Add(time.Minute), queue: "q", lockToken: "same-token", s: source}}
+			observed, handlers, attempts, effects := 0, 0, 0, 0
+			r := newReceiver(source, "q", []ReceiverOption{WithErrorHandler(func(error) { observed++; cancel() })})
+			clock := useSettlementClock(r)
+			advanceRPC := func(callCtx context.Context, d time.Duration) bool {
+				if deadline, ok := callCtx.Deadline(); ok && deadline.Sub(clock.time()) < d {
+					d = deadline.Sub(clock.time())
+				}
+				clock.advance(d)
+				return callCtx.Err() == nil
+			}
+			settle := func(callCtx context.Context) error {
+				attempts++
+				if attempts == 1 {
+					if !advanceRPC(callCtx, time.Second) {
+						return callCtx.Err()
+					}
+					effects++ // provider committed; the response is delayed and then lost
+					if !advanceRPC(callCtx, 7*time.Second) {
+						return callCtx.Err()
+					}
+					return io.EOF
+				}
+				if !advanceRPC(callCtx, 8*time.Second) {
+					return callCtx.Err()
+				}
+				cancel()
+				return nil
+			}
+			if operation == "complete" {
+				f.completeFn = settle
+			} else {
+				f.abandonFn = settle
+			}
+			err := r.Run(ctx, func(context.Context, *Message) error {
+				handlers++
+				if operation == "abandon" {
+					return errors.New("handler failure")
+				}
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) || observed != 0 || handlers != 1 || attempts != 2 || effects != 1 {
+				t.Fatalf("Run=%v observed=%d handlers=%d attempts=%d effects=%d", err, observed, handlers, attempts, effects)
+			}
+			if len(source.identities) != 2 || source.identities[0] != source.identities[1] {
+				t.Fatalf("request identity changed: %v", source.identities)
+			}
+		})
+	}
+}
+
+func TestReceiverSettlementBudgetDoesNotInventUncertainty(t *testing.T) {
+	r := newReceiver(nil, "q", nil)
+	clock := useSettlementClock(r)
+	ctx, cancel := clock.withTimeout(context.Background(), r.settlement.totalTimeout)
+	defer cancel()
+	err := r.retrySettlement(ctx, func(context.Context) error { clock.advance(30 * time.Second); return nil })
+	if err != nil {
+		t.Fatalf("confirmed acknowledgement replaced by deadline: %v", err)
+	}
+	ctx, cancel = clock.withTimeout(context.Background(), r.settlement.totalTimeout)
+	defer cancel()
+	clock.advance(30 * time.Second)
+	calls := 0
+	err = r.retrySettlement(ctx, func(context.Context) error { calls++; return nil })
+	if calls != 0 || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("pre-expired budget calls=%d err=%v", calls, err)
+	}
+}
+
+func TestReceiverSettlementExhaustionPreservesLastCause(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"fast EOF", io.EOF}, {"HTTP 503 body is not permanent", &HTTPError{StatusCode: 503, cause: ErrPermissionDenied}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newReceiver(nil, "q", nil)
+			clock := useSettlementClock(r)
+			start := clock.time()
+			ctx, cancel := clock.withTimeout(context.Background(), r.settlement.totalTimeout)
+			defer cancel()
+			attempts := 0
+			err := r.retrySettlement(ctx, func(context.Context) error { attempts++; return tc.cause })
+			if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, tc.cause) {
+				t.Fatalf("exhausted error=%v, want outcome unknown and original cause", err)
+			}
+			if attempts < 2 || clock.time().Sub(start) < 30*time.Second || clock.time().Sub(start) > 31*time.Second {
+				t.Fatalf("attempts=%d elapsed=%s", attempts, clock.time().Sub(start))
+			}
+			if tc.name != "fast EOF" {
+				var status *HTTPError
+				if !errors.As(err, &status) || status.StatusCode != 503 {
+					t.Fatal("HTTP error type lost")
+				}
+				fatal := false
+				r.settleErr(err, func() bool { return false }, func(error, bool) { fatal = true })
+				if fatal {
+					t.Fatal("transient status became permanent after wrapping")
+				}
+			}
+		})
+	}
+}
+
+func TestReceiverSettlementAttemptTimeoutAndPermanentBoundary(t *testing.T) {
+	r := newReceiver(nil, "q", nil)
+	clock := useSettlementClock(r)
+	var retryWait time.Duration
+	r.settlement.wait = func(ctx context.Context, d time.Duration) bool {
+		retryWait += d
+		return clock.wait(ctx, d)
+	}
+	start := clock.time()
+	ctx, cancel := clock.withTimeout(context.Background(), r.settlement.totalTimeout)
+	defer cancel()
+	attempts := 0
+	var attemptBudgets []time.Duration
+	err := r.retrySettlement(ctx, func(callCtx context.Context) error {
+		attempts++
+		deadline, _ := callCtx.Deadline()
+		remaining := deadline.Sub(clock.time())
+		if remaining <= 0 || remaining > 15*time.Second {
+			t.Fatalf("attempt remaining=%s", remaining)
+		}
+		attemptBudgets = append(attemptBudgets, remaining)
+		clock.advance(remaining)
+		return callCtx.Err()
+	})
+	if attempts != 2 || clock.time().Sub(start) != 30*time.Second || !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("attempts=%d elapsed=%s err=%v", attempts, clock.time().Sub(start), err)
+	}
+	if retryWait <= 0 || attemptBudgets[0] != 15*time.Second || attemptBudgets[1] != 15*time.Second-retryWait {
+		t.Fatalf("blackhole attempt budgets=%v, want first 15s and total-budget-clipped replay", attemptBudgets)
+	}
+	for _, terminal := range []error{ErrLockLost, ErrUnauthenticated, ErrInvalidArgument, &HTTPError{StatusCode: 403, cause: ErrPermissionDenied}} {
+		r := newReceiver(nil, "q", nil)
+		clock := useSettlementClock(r)
+		ctx, cancel := clock.withTimeout(context.Background(), r.settlement.totalTimeout)
+		got := r.retrySettlement(ctx, func(context.Context) error { clock.advance(30 * time.Second); return terminal })
+		cancel()
+		if !errors.Is(got, terminal) || errors.Is(got, ErrOutcomeUnknown) {
+			t.Fatalf("terminal identity lost or marked outcome unknown: %v", got)
+		}
+	}
+}
+
+func TestReceiverSettlementCancellationJoinsConfirmation(t *testing.T) {
+	for _, operation := range []string{"complete", "abandon"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := &fakeSource{}
+			source := &settlementIdentitySource{fakeSource: f}
+			f.batch = []*Message{{SequenceNumber: 7, LockedUntil: time.Now().Add(time.Minute), queue: "q", lockToken: "same-token", s: source}}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			observed, handlers, attempts := 0, 0, 0
+			r := newReceiver(source, "q", []ReceiverOption{WithErrorHandler(func(error) { observed++ })})
+			clock := useSettlementClock(r)
+			settle := func(callCtx context.Context) error {
+				attempts++
+				if attempts == 1 {
+					if callCtx.Err() != nil {
+						t.Error("Run cancellation canceled fresh cleanup context")
+					}
+					close(entered)
+					<-release
+				}
+				clock.advance(3 * time.Second)
+				if err := callCtx.Err(); err != nil {
+					return err
+				}
+				if attempts == 1 {
+					return io.EOF
+				}
+				return nil
+			}
+			if operation == "complete" {
+				f.completeFn = settle
+			} else {
+				f.abandonFn = settle
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- r.Run(ctx, func(context.Context, *Message) error {
+					handlers++
+					cancel()
+					if operation == "abandon" {
+						return context.Canceled
+					}
+					return nil
+				})
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("cleanup did not start")
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("Run returned before cleanup was released: %v", err)
+			default:
+			}
+			releaseOnce.Do(func() { close(release) })
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run did not join cleanup")
+			}
+			if observed != 0 || handlers != 1 || attempts != 2 || len(source.identities) != 2 || source.identities[0] != source.identities[1] {
+				t.Fatalf("observed=%d handlers=%d attempts=%d identities=%v", observed, handlers, attempts, source.identities)
+			}
+		})
+	}
+}
+
+// ─── broker server elapsed clock alignment ───
+
+func TestServerElapsedMapsOnlyNetworkUncertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		offset       time.Duration
+		date         bool
+		invalidExact bool
+	}{
+		{name: "broker behind", offset: -35 * time.Second},
+		{name: "broker ahead", offset: 35 * time.Second},
+		{name: "Date fallback", offset: -35 * time.Second, date: true},
+		{name: "invalid exact clock uses Date", offset: 35 * time.Second, date: true, invalidExact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := time.Now()
+			server := received.Add(tc.offset).Truncate(time.Millisecond)
+			resolution := time.Millisecond
+			header := make(http.Header)
+			if tc.date {
+				server = server.Truncate(time.Second)
+				resolution = time.Second
+				header.Set("Date", server.UTC().Format(http.TimeFormat))
+				if tc.invalidExact {
+					header.Set(wire.ServerTimeHeader, "invalid")
+				}
+			} else {
+				header.Set(wire.ServerTimeHeader, strconv.FormatInt(server.UnixNano()/int64(time.Millisecond), 10))
+			}
+			header.Set("X-Mqlite-Server-Elapsed-Ms", "20000")
+			const total = 20400 * time.Millisecond
+			observation := observeServerTime(header, received.Add(-total), received)
+			// The broker timestamp is sampled after its twenty-second wait.
+			// Charge the entire remaining 400ms as network uncertainty; do not
+			// charge that wait a second time or assume a symmetric response leg.
+			wantUpper := server.Add(resolution).Add(400 * time.Millisecond)
+			if !observation.serverUpper.Equal(wantUpper) {
+				t.Fatalf("server upper bound = %v, want %v", observation.serverUpper, wantUpper)
+			}
+			if observation.responseRTT != total {
+				t.Fatal("server elapsed changed the full RPC budget used for renewal")
+			}
+			deadline, ok := observation.localLeaseDeadline(server.Add(3 * time.Second))
+			wantDeadline := received.Add(3*time.Second - resolution - 400*time.Millisecond)
+			if !ok || deadline.Sub(wantDeadline) > time.Millisecond || wantDeadline.Sub(deadline) > time.Millisecond {
+				t.Fatalf("mapped lease = %v, %v, want %v", deadline, ok, wantDeadline)
+			}
+		})
+	}
+}
+
+func TestServerElapsedHeaderValidationKeepsUnprovenTimeCharged(t *testing.T) {
+	const maxDuration = time.Duration(1<<63 - 1)
+	const ordinaryRTT = 1000*time.Millisecond + 500*time.Microsecond
+	for _, tc := range []struct {
+		name     string
+		values   []string
+		rtt      time.Duration
+		credited time.Duration
+	}{
+		{name: "missing", rtt: ordinaryRTT},
+		{name: "zero", values: []string{"0"}, rtt: ordinaryRTT},
+		{name: "valid", values: []string{"700"}, rtt: ordinaryRTT, credited: 700 * time.Millisecond},
+		{name: "leading zeroes", values: []string{"000700"}, rtt: ordinaryRTT, credited: 700 * time.Millisecond},
+		{name: "floor keeps submillisecond network budget", values: []string{"1000"}, rtt: ordinaryRTT, credited: time.Second},
+		{name: "larger than measured RTT", values: []string{"1001"}, rtt: ordinaryRTT},
+		{name: "empty", values: []string{""}, rtt: ordinaryRTT},
+		{name: "negative", values: []string{"-1"}, rtt: ordinaryRTT},
+		{name: "negative zero", values: []string{"-0"}, rtt: ordinaryRTT},
+		{name: "explicit plus", values: []string{"+1"}, rtt: ordinaryRTT},
+		{name: "leading space", values: []string{" 1"}, rtt: ordinaryRTT},
+		{name: "trailing space", values: []string{"1 "}, rtt: ordinaryRTT},
+		{name: "fractional", values: []string{"1.0"}, rtt: ordinaryRTT},
+		{name: "exponent", values: []string{"1e3"}, rtt: ordinaryRTT},
+		{name: "joined values", values: []string{"1, 2"}, rtt: ordinaryRTT},
+		{name: "duplicate values", values: []string{"1", "1"}, rtt: ordinaryRTT},
+		{name: "non ASCII digits", values: []string{"\u0661"}, rtt: ordinaryRTT},
+		{name: "duration conversion overflow", values: []string{"9223372036854775807"}, rtt: ordinaryRTT},
+		{name: "unsigned parse overflow", values: []string{"18446744073709551616"}, rtt: ordinaryRTT},
+		{name: "maximum valid duration", values: []string{"9223372036854"}, rtt: maxDuration, credited: 9223372036854 * time.Millisecond},
+		{name: "overflowing duration beyond maximum RTT", values: []string{"9223372036855"}, rtt: maxDuration},
+		{name: "less than one millisecond", values: []string{"1"}, rtt: 500 * time.Microsecond},
+		{name: "negative observed RTT", values: []string{"1"}, rtt: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := time.Now()
+			server := received.Add(-35 * time.Second).Truncate(time.Millisecond)
+			header := make(http.Header)
+			header.Set(wire.ServerTimeHeader, strconv.FormatInt(server.UnixNano()/int64(time.Millisecond), 10))
+			if tc.values != nil {
+				header["X-Mqlite-Server-Elapsed-Ms"] = tc.values
+			}
+			observation := observeServerTime(header, received.Add(-tc.rtt), received)
+			rtt := tc.rtt
+			if rtt < 0 {
+				rtt = 0
+			}
+			want := server.Add(time.Millisecond).Add(rtt - tc.credited)
+			if !observation.serverUpper.Equal(want) || observation.responseRTT != rtt {
+				t.Fatalf("upper=%v RTT=%v, want upper=%v full RTT=%v", observation.serverUpper, observation.responseRTT, want, rtt)
+			}
+		})
+	}
+}
+
+func TestServerElapsedNeverCreatesMissingClockOrContaminatesNextResponse(t *testing.T) {
+	received := time.Now()
+	header := make(http.Header)
+	header.Set("X-Mqlite-Server-Elapsed-Ms", "20000")
+	missing := observeServerTime(header, received.Add(-20*time.Second), received)
+	if !missing.serverUpper.IsZero() || missing.responseRTT != 20*time.Second {
+		t.Fatal("elapsed time fabricated a broker clock")
+	}
+	if _, ok := missing.localLeaseDeadline(received.Add(time.Minute)); ok {
+		t.Fatal("a response without a broker clock mapped an absolute lease")
+	}
+	server := received.Add(-35 * time.Second).Truncate(time.Millisecond)
+	header.Set(wire.ServerTimeHeader, strconv.FormatInt(server.UnixNano()/int64(time.Millisecond), 10))
+	long := observeServerTime(header, received.Add(-20*time.Second), received)
+	if !long.serverUpper.Equal(server.Add(time.Millisecond)) {
+		t.Fatal("long request did not discount its own elapsed time")
+	}
+	// An older broker (or stripped elapsed header) keeps the full RTT, even
+	// immediately after an otherwise identical response supplied elapsed time.
+	header.Del("X-Mqlite-Server-Elapsed-Ms")
+	next := observeServerTime(header, received.Add(-20*time.Millisecond), received)
+	if !next.serverUpper.Equal(server.Add(21*time.Millisecond)) || next.responseRTT != 20*time.Millisecond {
+		t.Fatal("elapsed observation escaped the response that supplied it")
+	}
+}
+
+// ─── renew managed leases through terminal settlement confirmation ───
+
+func TestRenewalHandoffStopDoesNotHideInFlightErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response error
+		want     error
+		fatal    bool
+		late     bool
+	}{
+		{"transient_with_live_lease", &HTTPError{StatusCode: 503}, nil, false, false},
+		{"lock_lost", &HTTPError{StatusCode: 409, cause: ErrLockLost}, ErrLockLost, false, false},
+		{"unauthenticated", &HTTPError{StatusCode: 401, cause: ErrUnauthenticated}, ErrUnauthenticated, true, false},
+		{"permission_denied", &HTTPError{StatusCode: 403, cause: ErrPermissionDenied}, ErrPermissionDenied, true, false},
+		{"late_ack_after_deadline", nil, ErrLockLost, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSource{}
+			m := &Message{SequenceNumber: 1, queue: "q", s: f}
+			started, release, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+				close(started)
+				if tc.late {
+					<-ctx.Done()
+					return time.Now().Add(time.Hour), nil
+				}
+				<-release
+				return time.Time{}, tc.response
+			}
+			observed := make(chan error, 2)
+			order := make(chan string, 2)
+			r := newReceiver(f, "q", []ReceiverOption{WithErrorHandler(func(err error) { order <- "notify"; observed <- err })})
+			state := newRenewalState(time.Now().Add(200*time.Millisecond), 0, false, false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan renewalOutcome, 1)
+			go func() {
+				done <- r.renewLoop(ctx, m, &state, func() {}, func() bool { return false }, func(error, bool) { order <- "fail" }, false, stop)
+			}()
+			<-started
+			// Order is deterministic: quiescence was requested before this RPC finished.
+			close(stop)
+			close(release)
+			select {
+			case outcome := <-done:
+				if outcome.skipSettlement != (tc.want != nil) {
+					t.Fatalf("skipSettlement=%v", outcome.skipSettlement)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stopped heartbeat did not finish its in-flight response")
+			}
+			if tc.want == nil {
+				if len(observed) != 0 || len(order) != 0 {
+					t.Fatal("live transient failure became terminal")
+				}
+				return
+			}
+			select {
+			case err := <-observed:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("error=%v,want %v", err, tc.want)
+				}
+			default:
+				t.Fatal("quiescence swallowed an in-flight failure")
+			}
+			if tc.fatal {
+				if <-order != "fail" || <-order != "notify" {
+					t.Fatal("permanent failure ordering changed")
+				}
+			} else if <-order != "notify" || len(order) != 0 {
+				t.Fatal("advisory loss became fatal")
+			}
+		})
+	}
+}
+
+func TestSettlementHandoffRetainsLeaseAfterTransientRenewalFailure(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	started, handoffStarted, allowError, settlingRenewed := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls int32
+	f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			return time.Now().Add(500 * time.Millisecond), nil
+		case 2:
+			close(started)
+			<-allowError
+			return time.Time{}, &HTTPError{StatusCode: 503}
+		default:
+			close(settlingRenewed)
+			return time.Now().Add(time.Hour), nil
+		}
+	}
+	f.completeFn = func(ctx context.Context) error {
+		select {
+		case <-settlingRenewed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	observed := make(chan error, 2)
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { observed <- err })})
+	var once sync.Once
+	r.settlement.withTimeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+		once.Do(func() { close(handoffStarted) })
+		return context.WithTimeout(ctx, d)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.process(context.Background(), message, func(context.Context, *Message) error { <-started; return nil }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+	}()
+	<-handoffStarted
+	close(allowError)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handoff did not preserve a live confirmed lease after a transient renewal error")
+	}
+	if atomic.LoadInt32(&calls) != 3 || len(observed) != 0 {
+		t.Fatalf("renew calls/errors=%d/%d", atomic.LoadInt32(&calls), len(observed))
+	}
+}
+
+func TestSettlementHandoffPreservesFinalRenewalFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		response  error
+		want      error
+		permanent bool
+		late      bool
+	}{
+		{"lock_lost", &HTTPError{StatusCode: 409, cause: ErrLockLost}, ErrLockLost, false, false},
+		{"unauthenticated", &HTTPError{StatusCode: 401, cause: ErrUnauthenticated}, ErrUnauthenticated, true, false},
+		{"permission_denied", &HTTPError{StatusCode: 403, cause: ErrPermissionDenied}, ErrPermissionDenied, true, false},
+		{"late_ack_after_attempt_deadline", nil, ErrLockLost, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSource{}
+			message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+			started, handlerReturned, allowReturn := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var calls, settled int32
+			f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+				if atomic.AddInt32(&calls, 1) == 1 {
+					return time.Now().Add(200 * time.Millisecond), nil
+				}
+				close(started)
+				if tc.late {
+					<-ctx.Done()
+					return time.Now().Add(time.Hour), nil
+				}
+				<-allowReturn
+				return time.Time{}, tc.response
+			}
+			f.completeFn = func(context.Context) error { atomic.AddInt32(&settled, 1); return nil }
+			observed := make(chan error, 2)
+			order := make(chan string, 2)
+			r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { order <- "notify"; observed <- err })})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				r.process(context.Background(), message, func(context.Context, *Message) error { <-started; close(handlerReturned); return nil }, func() {}, func() bool { return false }, func(error, bool) { order <- "fail" }, false)
+			}()
+			<-handlerReturned
+			close(allowReturn)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handoff failed to join terminal renewal")
+			}
+			select {
+			case err := <-observed:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("renewal error=%v, want %v", err, tc.want)
+				}
+			default:
+				t.Fatal("handoff swallowed terminal renewal error")
+			}
+			if atomic.LoadInt32(&settled) != 0 || len(observed) != 0 {
+				t.Fatal("handoff settled after failure or duplicated notification")
+			}
+			if tc.permanent {
+				if <-order != "fail" || <-order != "notify" {
+					t.Fatal("permanent failure was not observed before notification")
+				}
+			} else if <-order != "notify" || len(order) != 0 {
+				t.Fatal("advisory renewal failure became fatal")
+			}
+		})
+	}
+}
+
+func TestSettlementHandoffSharesConfirmationBudget(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	started, canceled, allowExit := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls, settled, budgets int32
+	f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return time.Now().Add(time.Second), nil
+		}
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-allowExit
+		return time.Now().Add(time.Hour), nil
+	}
+	f.completeFn = func(context.Context) error { atomic.AddInt32(&settled, 1); return nil }
+	observed := make(chan error, 2)
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { observed <- err })})
+	r.settlement.totalTimeout = 30 * time.Millisecond
+	r.settlement.withTimeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+		if d == r.settlement.totalTimeout {
+			atomic.AddInt32(&budgets, 1)
+		}
+		return context.WithTimeout(ctx, d)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.process(context.Background(), message, func(context.Context, *Message) error { <-started; return nil }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+	}()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		close(allowExit)
+		t.Fatal("handoff did not cancel at the shared confirmation deadline")
+	}
+	select {
+	case <-done:
+		close(allowExit)
+		t.Fatal("handoff deadline released its worker before renewal joined")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(allowExit)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handoff did not join after cancellation")
+	}
+	if atomic.LoadInt32(&budgets) != 1 || atomic.LoadInt32(&settled) != 0 {
+		t.Fatal("handoff reset its budget or attempted settlement after exhaustion")
+	}
+	select {
+	case err := <-observed:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("handoff deadline error=%v", err)
+		}
+	default:
+		t.Fatal("exhausted confirmation budget was silent")
+	}
+}
+
+func TestSettlementHandoffFinishesHealthyRenewal(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	started, handlerReturned, allowReturn, exited := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	canceled := make(chan struct{}, 1)
+	var calls int32
+	f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			return time.Now().Add(time.Second), nil
+		case 2:
+			close(started)
+			select {
+			case <-ctx.Done():
+				canceled <- struct{}{}
+			case <-allowReturn:
+			}
+			close(exited)
+			return time.Now().Add(time.Hour), nil
+		default:
+			return time.Now().Add(time.Hour), nil
+		}
+	}
+	var settled int32
+	f.completeFn = func(ctx context.Context) error {
+		select {
+		case <-exited:
+		default:
+			t.Error("Complete preceded renewal join")
+		}
+		atomic.AddInt32(&settled, 1)
+		// A fresh confirmed lease must replace the old short schedule during handoff.
+		select {
+		case <-time.After(700 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	observed := make(chan error, 4)
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { observed <- err })})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.process(context.Background(), message, func(context.Context, *Message) error { <-started; close(handlerReturned); return nil }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+	}()
+	<-handlerReturned
+	select {
+	case <-canceled:
+		close(allowReturn)
+		<-done
+		t.Fatal("normal handoff canceled a healthy in-flight renewal")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(allowReturn)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("healthy renewal did not join before settlement")
+	}
+	if atomic.LoadInt32(&calls) != 2 || atomic.LoadInt32(&settled) != 1 || len(observed) != 0 {
+		t.Fatalf("renew/settle/errors = %d/%d/%d", atomic.LoadInt32(&calls), atomic.LoadInt32(&settled), len(observed))
+	}
+}
+
+func TestSettlementHandoffAfterRunCancellationJoinsRenewAndRetainsConfirmedLease(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	secondStarted, secondCanceled, allowSecond := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	thirdStarted, completeStarted := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(allowSecond) }) }
+	defer release()
+	var calls int32
+	f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			return time.Now().Add(time.Second), nil
+		case 2:
+			close(secondStarted)
+			<-ctx.Done()
+			close(secondCanceled)
+			<-allowSecond
+			return time.Now().Add(time.Hour), nil
+		default:
+			close(thirdStarted)
+			return time.Now().Add(2 * time.Second), nil
+		}
+	}
+	f.completeFn = func(context.Context) error {
+		close(completeStarted)
+		select {
+		case <-thirdStarted:
+			return nil
+		case <-time.After(2 * time.Second):
+			return ErrInvalidArgument
+		}
+	}
+	var observed int32
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) {
+		atomic.AddInt32(&observed, 1)
+		t.Errorf("handoff error: %v", err)
+	})})
+	ctx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.process(ctx, message, func(context.Context, *Message) error { <-secondStarted; cancelRun(); return nil }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+	}()
+	select {
+	case <-secondCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handling renewal did not observe handoff cancellation")
+	}
+	select {
+	case <-completeStarted:
+		t.Fatal("settlement ran before the handling renewal joined")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("settlement did not use the last confirmed lease after handoff")
+	}
+	if atomic.LoadInt32(&calls) != 3 || atomic.LoadInt32(&observed) != 0 {
+		t.Fatal("handoff lost the confirmed lease or accepted a canceled late renewal")
+	}
+}
+
+func TestHandlingRenewalGoexitCancelsHandlerAndSkipsSettlement(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	var goexited int32
+	f.renewDeadlineFn = func(context.Context) (time.Time, error) {
+		atomic.StoreInt32(&goexited, 1)
+		runtime.Goexit()
+		return time.Time{}, nil
+	}
+	observed := make(chan error, 4)
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { observed <- err })})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.process(ctx, message, func(handlerCtx context.Context, _ *Message) error { <-handlerCtx.Done(); return handlerCtx.Err() }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handling heartbeat Goexit did not cancel and join its handler")
+	}
+	if atomic.LoadInt32(&goexited) != 1 {
+		t.Fatal("test did not exercise transport Goexit")
+	}
+	select {
+	case err := <-observed:
+		if !errors.Is(err, ErrLockLost) {
+			t.Fatalf("aborted heartbeat=%v, want LockLost", err)
+		}
+	default:
+		t.Fatal("aborted handling heartbeat was silent")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.completeCalls != 0 || f.abandonCalls != 0 {
+		t.Fatal("aborted heartbeat authorized settlement")
+	}
+}
+
+func TestSettlementRenewalGoexitDoesNotStrandJoin(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	started := make(chan struct{})
+	f.renewDeadlineFn = func(context.Context) (time.Time, error) { close(started); runtime.Goexit(); return time.Time{}, nil }
+	f.completeFn = func(context.Context) error { <-started; return nil }
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { t.Errorf("unexpected error: %v", err) })})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.process(context.Background(), message, func(context.Context, *Message) error { return nil }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat Goexit stranded settlement join")
+	}
+}
+
+func TestSettlementHeartbeatPermanentFailureStopsRunBeforeNotification(t *testing.T) {
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+	notifyEntered, releaseNotify := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseNotify) }) }
+	defer release()
+	var receiveContext context.Context
+	f.receiveFn = func(ctx context.Context, call int, _ string) ([]*Message, error) {
+		if call == 1 {
+			receiveContext = ctx
+			return []*Message{message}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	f.renewDeadlineFn = func(context.Context) (time.Time, error) { return time.Time{}, ErrPermissionDenied }
+	f.completeFn = func(context.Context) error { <-notifyEntered; return nil }
+	var notifications int32
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithConcurrency(1), WithErrorHandler(func(err error) {
+		if !errors.Is(err, ErrPermissionDenied) {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if receiveContext == nil || receiveContext.Err() == nil {
+			t.Error("Run was not stopped before the permanent renewal notification")
+		}
+		atomic.AddInt32(&notifications, 1)
+		close(notifyEntered)
+		<-releaseNotify
+	})})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, func(context.Context, *Message) error { return nil }) }()
+	select {
+	case <-notifyEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("settlement heartbeat did not report its permanent failure")
+	}
+	f.mu.Lock()
+	calls := f.calls
+	f.mu.Unlock()
+	select {
+	case <-done:
+		t.Fatal("Run returned before the notifying heartbeat joined")
+	case <-time.After(20 * time.Millisecond):
+	}
+	f.mu.Lock()
+	later := f.calls
+	f.mu.Unlock()
+	if later != calls {
+		t.Fatal("claim started after permanent renewal failure")
+	}
+	release()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("Run=%v, want original permanent renewal failure", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not join after notification returned")
+	}
+	if atomic.LoadInt32(&notifications) != 1 {
+		t.Fatal("permanent heartbeat failure was not reported exactly once")
+	}
+}
+
+func TestSettlementPanicAndGoexitJoinHeartbeat(t *testing.T) {
+	for _, goexit := range []bool{false, true} {
+		name := "panic"
+		if goexit {
+			name = "Goexit"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := &fakeSource{}
+			message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
+			f.renewDeadlineFn = func(ctx context.Context) (time.Time, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+				return time.Time{}, ctx.Err()
+			}
+			f.completeFn = func(context.Context) error {
+				<-started
+				if goexit {
+					runtime.Goexit()
+				}
+				panic("controlled settlement panic")
+			}
+			r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { t.Errorf("unexpected error: %v", err) })})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer func() { _ = recover() }()
+				r.process(context.Background(), message, func(context.Context, *Message) error { return nil }, func() {}, func() bool { return false }, func(error, bool) {}, false)
+			}()
+			select {
+			case <-canceled:
+			case <-time.After(3 * time.Second):
+				t.Fatal("settlement unwind did not cancel its heartbeat")
+			}
+			select {
+			case <-done:
+				t.Fatal("settlement unwind returned before its heartbeat exited")
+			case <-time.After(20 * time.Millisecond):
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("settlement unwind failed to join heartbeat")
+			}
+		})
+	}
+}
+
+func TestSettlementRenewalLossIsResolvedByFinalSettlement(t *testing.T) {
+	for _, outcome := range []string{"confirmed", "replayed", "lock lost", "unknown"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := &fakeSource{}
+			message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(500 * time.Millisecond), queue: "q", s: f}
+			renewLost := make(chan struct{})
+			var once sync.Once
+			f.renewDeadlineFn = func(context.Context) (time.Time, error) {
+				once.Do(func() { close(renewLost) })
+				return time.Time{}, ErrLockLost
+			}
+			attempts := 0
+			complete := func(context.Context) error {
+				attempts++
+				select {
+				case <-renewLost:
+				case <-time.After(2 * time.Second):
+					return ErrInvalidArgument
+				}
+				switch outcome {
+				case "confirmed":
+					return nil
+				case "replayed":
+					if attempts == 1 {
+						return errors.New("lost committed settlement acknowledgement")
+					}
+					return nil
+				case "lock lost":
+					return ErrLockLost
+				default:
+					return errors.New("settlement response unavailable")
+				}
+			}
+			f.completeFn = complete
+			var mu sync.Mutex
+			var observed []error
+			r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) {
+				mu.Lock()
+				observed = append(observed, err)
+				mu.Unlock()
+			})})
+			if outcome == "unknown" {
+				r.settlement.totalTimeout = 350 * time.Millisecond
+				r.settlement.attemptTimeout = 100 * time.Millisecond
+			}
+			handlers := 0
+			r.process(context.Background(), message, func(context.Context, *Message) error { handlers++; return nil }, func() {}, func() bool { return false }, func(error, bool) { t.Error("ownership loss must not stop Run") }, false)
+			select {
+			case <-renewLost:
+			default:
+				t.Fatal("settlement did not overlap an ownership-losing heartbeat")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if handlers != 1 {
+				t.Fatal("handler repeated")
+			}
+			if outcome == "confirmed" || outcome == "replayed" {
+				if outcome == "replayed" && attempts != 2 {
+					t.Fatal("settlement did not replay after the lost acknowledgement")
+				}
+				if len(observed) != 0 {
+					t.Fatalf("own settlement loss was reported: %v", observed)
+				}
+				return
+			}
+			if len(observed) != 1 {
+				t.Fatalf("observed %d errors, want the single final settlement outcome", len(observed))
+			}
+			if outcome == "lock lost" {
+				if !errors.Is(observed[0], ErrLockLost) {
+					t.Fatalf("final error = %v, want lock lost", observed[0])
+				}
+			} else if !errors.Is(observed[0], ErrOutcomeUnknown) || errors.Is(observed[0], ErrLockLost) {
+				t.Fatalf("unconfirmed settlement lost Unknown identity: %v", observed[0])
+			}
+		})
+	}
+}
+
+func writeReceiverSettlementResponse(w http.ResponseWriter, rec *httptest.ResponseRecorder) {
+	for key, values := range rec.Header() {
+		w.Header()[key] = append([]string(nil), values...)
+	}
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(rec.Body.Bytes())
+}
+
+type receiverSettlementBody struct {
+	io.ReadCloser
+	data []byte
+	done func()
+}
+
+func (b *receiverSettlementBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.data = append(b.data, p[:n]...)
+	if err == io.EOF && b.done != nil {
+		var response wire.SettleResponse
+		if json.Unmarshal(b.data, &response) == nil && response.Ok {
+			b.done()
+		}
+		b.done = nil
+	}
+	return n, err
+}
+
+type receiverSettlementTransport struct {
+	next http.RoundTripper
+	ack  func()
+}
+
+func (t receiverSettlementTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := t.next.RoundTrip(req)
+	if err == nil && response != nil && response.StatusCode == http.StatusOK && req.URL.Path == wire.PathComplete {
+		response.Body = &receiverSettlementBody{ReadCloser: response.Body, done: t.ack}
+	}
+	return response, err
+}
+
+// The delay is before the real engine's fenced Complete, not in the response
+// after it committed. Stopping renewal at handler return loses this live token.
+func TestReceiverRenewsUntilRealBrokerSettlementConfirmed(t *testing.T) {
+	for _, cancelDuringSettlement := range []bool{false, true} {
+		name := "normal"
+		if cancelDuringSettlement {
+			name = "Run canceled during settlement"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng, err := engine.Open(context.Background(), engine.Options{DB: ":memory:", DisableBackground: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+			const queue = "settlement-renewal"
+			if err = eng.CreateQueue(context.Background(), queue, engine.QueueConfig{LockDurationMs: 1000, MaxDeliveryCount: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = eng.SendOne(context.Background(), queue, engine.OutMessage{Body: []byte("payload")}); err != nil {
+				t.Fatal(err)
+			}
+			completeStarted := make(chan struct{})
+			var completeOnce sync.Once
+			var renewCalls atomic.Int64
+			handler := server.New(eng, nil).Handler()
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == wire.PathComplete {
+					completeOnce.Do(func() { close(completeStarted) })
+					timer := time.NewTimer(1250 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-req.Context().Done():
+						return
+					}
+				}
+				if req.URL.Path == wire.PathRenewBatch || req.URL.Path == wire.PathRenew {
+					renewCalls.Add(1)
+				}
+				handler.ServeHTTP(w, req)
+			}))
+			defer broker.Close()
+			ack := make(chan struct{})
+			var ackOnce sync.Once
+			client, err := Open(context.Background(), broker.URL, WithHTTPClient(&http.Client{Transport: receiverSettlementTransport{
+				next: broker.Client().Transport,
+				ack:  func() { ackOnce.Do(func() { close(ack) }) },
+			}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			var handlers atomic.Int64
+			observed := make(chan error, 8)
+			runDone := make(chan error, 1)
+			go func() {
+				runDone <- client.Receiver(queue, WithAutoRenew(), WithConcurrency(1), WithErrorHandler(func(err error) {
+					observed <- err
+				})).Run(ctx, func(context.Context, *Message) error { handlers.Add(1); return nil })
+			}()
+			defer func() {
+				cancel()
+				select {
+				case err := <-runDone:
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("Run = %v, want context.Canceled", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("Run did not join settlement and renewal")
+				}
+			}()
+			select {
+			case <-completeStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Complete did not start")
+			}
+			if cancelDuringSettlement {
+				cancel()
+			}
+			select {
+			case <-ack:
+			case err := <-observed:
+				t.Fatalf("live token lost while Complete was waiting: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Complete did not reach a successful response EOF")
+			}
+			if handlers.Load() != 1 || renewCalls.Load() == 0 {
+				t.Fatalf("handlers=%d renewals=%d", handlers.Load(), renewCalls.Load())
+			}
+			stats, err := eng.Stats(context.Background(), queue)
+			if err != nil || stats.Total != 0 || stats.DeadLettered != 0 {
+				t.Fatalf("final queue=%+v err=%v", stats, err)
+			}
+			select {
+			case err := <-observed:
+				t.Fatalf("unexpected receiver error: %v", err)
+			default:
+			}
+		})
+	}
+}
+
+func TestReceiverCoalescesRealPostCommitRenewalLoss(t *testing.T) {
+	for _, dropResponse := range []bool{false, true} {
+		name := "delayed acknowledgement"
+		if dropResponse {
+			name = "lost acknowledgement exact replay"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng, err := engine.Open(context.Background(), engine.Options{DB: ":memory:", DisableBackground: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+			const queue = "post-commit-renewal"
+			if err = eng.CreateQueue(context.Background(), queue, engine.QueueConfig{LockDurationMs: 1000, MaxDeliveryCount: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = eng.SendOne(context.Background(), queue, engine.OutMessage{Body: []byte("payload")}); err != nil {
+				t.Fatal(err)
+			}
+			renewLost := make(chan struct{})
+			var lostOnce sync.Once
+			var requestsMu sync.Mutex
+			var requests [][]byte
+			handler := server.New(eng, nil).Handler()
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == wire.PathRenewBatch {
+					// Exercise the legacy fenced Renew route's actual HTTP 409 as
+					// well as the SDK's established batch-capability fallback.
+					http.NotFound(w, req)
+					return
+				}
+				if req.URL.Path != wire.PathComplete && req.URL.Path != wire.PathRenew {
+					handler.ServeHTTP(w, req)
+					return
+				}
+				call := 0
+				if req.URL.Path == wire.PathComplete {
+					body, err := io.ReadAll(req.Body)
+					if err != nil {
+						http.Error(w, "request read failed", 400)
+						return
+					}
+					req.Body = io.NopCloser(bytes.NewReader(body))
+					requestsMu.Lock()
+					requests = append(requests, body)
+					call = len(requests)
+					requestsMu.Unlock()
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req) // the real settlement commits here
+				if req.URL.Path == wire.PathRenew && rec.Code == http.StatusConflict {
+					lostOnce.Do(func() { close(renewLost) })
+				}
+				if call == 1 && rec.Code == http.StatusOK {
+					select {
+					case <-renewLost:
+					case <-time.After(2 * time.Second):
+					}
+					if dropResponse {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err == nil {
+							_ = conn.Close()
+						}
+						return
+					}
+				}
+				writeReceiverSettlementResponse(w, rec)
+			}))
+			defer broker.Close()
+			ack := make(chan struct{})
+			var ackOnce sync.Once
+			client, err := Open(context.Background(), broker.URL, WithHTTPClient(&http.Client{Transport: receiverSettlementTransport{
+				next: broker.Client().Transport, ack: func() { ackOnce.Do(func() { close(ack) }) },
+			}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			observed := make(chan error, 8)
+			var handled atomic.Int64
+			done := make(chan error, 1)
+			go func() {
+				done <- client.Receiver(queue, WithAutoRenew(), WithConcurrency(1), WithErrorHandler(func(err error) { observed <- err })).Run(ctx, func(context.Context, *Message) error { handled.Add(1); return nil })
+			}()
+			defer func() {
+				cancel()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("Run = %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("Run did not join")
+				}
+			}()
+			select {
+			case <-ack:
+			case err := <-observed:
+				t.Fatalf("own committed settlement misreported: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("settlement acknowledgement did not arrive")
+			}
+			select {
+			case <-renewLost:
+			default:
+				t.Fatal("test did not exercise a post-commit Renew 409")
+			}
+			requestsMu.Lock()
+			defer requestsMu.Unlock()
+			want := 1
+			if dropResponse {
+				want = 2
+			}
+			if len(requests) != want || handled.Load() != 1 {
+				t.Fatalf("Complete calls=%d handlers=%d", len(requests), handled.Load())
+			}
+			for _, request := range requests[1:] {
+				if !bytes.Equal(requests[0], request) {
+					t.Fatal("settlement replay changed the exact request")
+				}
+			}
+			stats, err := eng.Stats(context.Background(), queue)
+			if err != nil || stats.Total != 0 {
+				t.Fatalf("queue=%+v err=%v", stats, err)
+			}
+			select {
+			case err := <-observed:
+				t.Fatalf("unexpected renewal/settlement error: %v", err)
+			default:
+			}
+		})
+	}
+}
+
+// ─── batched and ordered initial lease confirmation ───
+
+// TestReceiverInitialConfirmationBatchFitsSharedLease models one remote writer
+// already occupied for 400ms followed by 350ms renewal statements. Four
+// separately confirmed deliveries cannot all fit their original 1.5s lease;
+// one set-based confirmation can, without relaxing an item's watchdog.
+func TestReceiverInitialConfirmationBatchFitsSharedLease(t *testing.T) {
+	const messages = 4
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	var receiveCalls, renewalRequests, handlerCalls, completeCalls int
+	var batchSizes []int
+	var observed []error
+	deadlines := make(map[int64]time.Time)
+	handled := make(map[int64]int)
+	completed := make(map[int64]int)
+	writePermit := make(chan struct{}, 1)
+	writePermit <- struct{}{}
+	var occupied sync.Once
+	allComplete := make(chan struct{})
+	failed := make(chan error, 1)
+	serverStop := make(chan struct{})
+	writeJSON := func(w http.ResponseWriter, started time.Time, value interface{}) {
+		now := time.Now()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(wire.ServerTimeHeader, strconv.FormatInt(now.UnixNano()/int64(time.Millisecond), 10))
+		w.Header().Set(wire.ServerElapsedHeader, strconv.FormatInt(now.Sub(started).Nanoseconds()/int64(time.Millisecond), 10))
+		_ = json.NewEncoder(w).Encode(value)
+	}
+	wait := func(call context.Context, duration time.Duration) bool {
+		timer := time.NewTimer(duration)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return true
+		case <-call.Done():
+			return false
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		started := time.Now()
+		switch req.URL.Path {
+		case wire.PathReceive:
+			var receive wire.ReceiveRequest
+			if err := json.NewDecoder(req.Body).Decode(&receive); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			receiveCalls++
+			call := receiveCalls
+			mu.Unlock()
+			if call == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(wire.ErrorBody{Code: "unavailable", Message: "retry the same receive attempt"})
+				return
+			}
+			if call > 2 {
+				select {
+				case <-req.Context().Done():
+				case <-serverStop:
+				}
+				return
+			}
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			response := wire.ReceiveResponse{}
+			mu.Lock()
+			for i := 1; i <= messages; i++ {
+				sequence := int64(i)
+				deadlines[sequence] = deadline
+				response.Messages = append(response.Messages, wire.Message{SeqNumber: sequence, LockToken: fmt.Sprintf("token-%d", i), DeliveryCount: 1, MessageID: fmt.Sprintf("message-%d", i), Body: []byte(fmt.Sprintf("payload-%d", i)), LockedUntilMs: deadline.UnixNano() / int64(time.Millisecond)})
+			}
+			mu.Unlock()
+			writeJSON(w, started, response)
+		case wire.PathRenewBatch:
+			var request wire.RenewBatchRequest
+			if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			mu.Lock()
+			renewalRequests++
+			batchSizes = append(batchSizes, len(request.Messages))
+			mu.Unlock()
+			select {
+			case <-writePermit:
+			case <-req.Context().Done():
+				return
+			}
+			defer func() { writePermit <- struct{}{} }()
+			ready := true
+			occupied.Do(func() { ready = wait(req.Context(), 400*time.Millisecond) })
+			if !ready || !wait(req.Context(), 350*time.Millisecond) {
+				return
+			}
+			response := wire.RenewBatchResponse{}
+			now := time.Now()
+			mu.Lock()
+			for _, item := range request.Messages {
+				result := wire.SettleItemResult{SeqNumber: item.SeqNumber}
+				if item.LockToken == fmt.Sprintf("token-%d", item.SeqNumber) && deadlines[item.SeqNumber].After(now) {
+					result.Ok = true
+					deadlines[item.SeqNumber] = now.Add(3 * time.Second)
+					result.LockedUntilMs = deadlines[item.SeqNumber].UnixNano() / int64(time.Millisecond)
+				}
+				response.Results = append(response.Results, result)
+			}
+			mu.Unlock()
+			writeJSON(w, started, response)
+		case wire.PathComplete:
+			var request wire.SettleRequest
+			if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			mu.Lock()
+			if request.LockToken != fmt.Sprintf("token-%d", request.SeqNumber) || !deadlines[request.SeqNumber].After(time.Now()) {
+				mu.Unlock()
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			completed[request.SeqNumber]++
+			completeCalls++
+			count := completeCalls
+			mu.Unlock()
+			writeJSON(w, started, wire.SettleResponse{Ok: true})
+			if count == messages {
+				close(allComplete)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	defer close(serverStop)
+	client, err := Open(ctx, server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Receiver("q", WithConcurrency(messages), WithPrefetch(messages), WithAutoRenew(), WithErrorHandler(func(err error) {
+			mu.Lock()
+			observed = append(observed, err)
+			mu.Unlock()
+			select {
+			case failed <- err:
+			default:
+			}
+		})).Run(ctx, func(handlerCtx context.Context, message *Message) error {
+			mu.Lock()
+			handlerCalls++
+			handled[message.SequenceNumber]++
+			mu.Unlock()
+			if message.MessageID != fmt.Sprintf("message-%d", message.SequenceNumber) || string(message.Body) != fmt.Sprintf("payload-%d", message.SequenceNumber) || message.DeliveryCount != 1 {
+				return errors.New("delivery identity differs")
+			}
+			if !wait(handlerCtx, 20*time.Millisecond) {
+				return handlerCtx.Err()
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-allComplete:
+	case <-failed:
+	case <-ctx.Done():
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Run = %v, want caller cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Receiver did not join")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) != 0 || handlerCalls != messages || completeCalls != messages {
+		t.Fatalf("valid shared-budget batch failed: handlers=%d complete=%d errors=%v renewRequests=%d batchSizes=%v", handlerCalls, completeCalls, observed, renewalRequests, batchSizes)
+	}
+	for i := 1; i <= messages; i++ {
+		if handled[int64(i)] != 1 || completed[int64(i)] != 1 {
+			t.Fatalf("sequence %d handled/completed %d/%d", i, handled[int64(i)], completed[int64(i)])
+		}
+	}
+	if renewalRequests != 1 || len(batchSizes) != 1 || batchSizes[0] != messages {
+		t.Fatalf("initial confirmation requests=%d batchSizes=%v, want one batch of four", renewalRequests, batchSizes)
+	}
+}
+
+type initialBatchTestSource struct {
+	*fakeSource
+	initialFn func(context.Context, []*Message) ([]initialRenewalResult, error)
+}
+
+func (s *initialBatchTestSource) renewInitialBatch(ctx context.Context, _ string, messages []*Message) ([]initialRenewalResult, error) {
+	return s.initialFn(ctx, messages)
+}
+
+func TestInitialBatchConfirmationPreservesFences(t *testing.T) {
+	for _, name := range []string{"healthy", "partial-lost", "partial-expired", "partial-too-short", "unauthenticated", "permission-denied", "queue-missing", "transient", "invalid-count", "late-ack", "run-canceled", "transport-goexit", "misleading-503", "partial-permanent", "partial-misleading-503", "late-unsupported", "canceled-late-404", "canceled-late-403"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			base := &fakeSource{}
+			source := &initialBatchTestSource{fakeSource: base}
+			want := 4
+			switch name {
+			case "partial-lost", "partial-expired", "partial-too-short", "partial-misleading-503":
+				want = 3
+			case "healthy":
+			default:
+				want = 0
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			if name == "late-ack" || name == "late-unsupported" {
+				deadline = time.Now().Add(150 * time.Millisecond)
+			}
+			for i := int64(1); i <= 4; i++ {
+				base.batch = append(base.batch, &Message{SequenceNumber: i, LockedUntil: deadline, localLockedUntil: deadline, localLeaseResponseRTT: 2 * time.Second, queue: "q", s: source})
+			}
+			var calls int
+			source.initialFn = func(call context.Context, messages []*Message) ([]initialRenewalResult, error) {
+				calls++
+				switch name {
+				case "unauthenticated":
+					return nil, ErrUnauthenticated
+				case "permission-denied":
+					return nil, ErrPermissionDenied
+				case "queue-missing":
+					return nil, ErrQueueNotFound
+				case "transient":
+					return nil, &HTTPError{StatusCode: http.StatusServiceUnavailable}
+				case "misleading-503":
+					return nil, &HTTPError{StatusCode: http.StatusServiceUnavailable, cause: ErrPermissionDenied}
+				case "invalid-count":
+					return nil, nil
+				case "late-ack":
+					<-call.Done()
+				case "late-unsupported":
+					<-call.Done()
+					return nil, ErrUnsupported
+				case "run-canceled":
+					cancel()
+				case "canceled-late-404":
+					cancel()
+					return nil, &HTTPError{StatusCode: http.StatusNotFound, cause: ErrUnsupported}
+				case "canceled-late-403":
+					cancel()
+					return nil, &HTTPError{StatusCode: http.StatusForbidden, cause: ErrPermissionDenied}
+				case "transport-goexit":
+					runtime.Goexit()
+				}
+				results := make([]initialRenewalResult, len(messages))
+				for i := range results {
+					results[i].lease.deadline = time.Now().Add(30 * time.Second)
+				}
+				switch name {
+				case "partial-lost":
+					results[0].err = ErrLockLost
+				case "partial-expired":
+					results[0].lease.deadline = time.Now().Add(-time.Millisecond)
+				case "partial-too-short":
+					results[0].lease.deadline = time.Now().Add(20 * time.Millisecond)
+				case "partial-permanent":
+					results[3].err = ErrPermissionDenied
+				case "partial-misleading-503":
+					results[0].err = &HTTPError{StatusCode: http.StatusServiceUnavailable, cause: ErrPermissionDenied}
+				}
+				return results, nil
+			}
+			var mu sync.Mutex
+			var handled, observed int
+			var observedErrors []error
+			base.completeFn = func(context.Context) error {
+				base.mu.Lock()
+				complete := base.completeCalls
+				base.mu.Unlock()
+				if complete == want {
+					cancel()
+				}
+				return nil
+			}
+			receiver := newReceiver(source, "q", []ReceiverOption{WithConcurrency(4), WithPrefetch(4), WithAutoRenew(), WithErrorHandler(func(err error) {
+				mu.Lock()
+				observed++
+				observedErrors = append(observedErrors, err)
+				mu.Unlock()
+				if want == 0 {
+					cancel()
+				}
+			})})
+			err := receiver.Run(ctx, func(context.Context, *Message) error { mu.Lock(); handled++; mu.Unlock(); return nil })
+			switch name {
+			case "unauthenticated":
+				if !errors.Is(err, ErrUnauthenticated) {
+					t.Fatalf("Run = %v", err)
+				}
+			case "permission-denied", "partial-permanent":
+				if !errors.Is(err, ErrPermissionDenied) {
+					t.Fatalf("Run = %v", err)
+				}
+			case "queue-missing":
+				if !errors.Is(err, ErrQueueNotFound) {
+					t.Fatalf("Run = %v", err)
+				}
+			default:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Run = %v", err)
+				}
+			}
+			base.mu.Lock()
+			complete, receives, renews := base.completeCalls, base.calls, base.renewCalls
+			base.mu.Unlock()
+			mu.Lock()
+			gotHandled, gotObserved := handled, observed
+			mu.Unlock()
+			if calls != 1 || gotHandled != want || complete != want || renews != 0 {
+				t.Fatalf("initial=%d handler=%d complete=%d renew=%d want handler/complete=%d", calls, gotHandled, complete, renews, want)
+			}
+			if (name == "run-canceled" || name == "canceled-late-404" || name == "canceled-late-403") && gotObserved != 0 {
+				t.Fatal("late result notified after caller cancellation")
+			}
+			if name == "misleading-503" || name == "partial-misleading-503" {
+				for _, failure := range observedErrors {
+					if errors.Is(failure, ErrPermissionDenied) || !errors.Is(failure, ErrLockLost) {
+						t.Fatalf("misleading 503 escaped lock-loss classification: %v", failure)
+					}
+				}
+			}
+			if name == "unauthenticated" || name == "permission-denied" || name == "queue-missing" || name == "partial-permanent" {
+				if receives != 1 || gotObserved != 1 {
+					t.Fatalf("permanent failure performed extra receive or notification: %d/%d", receives, gotObserved)
+				}
+			}
+		})
+	}
+}
+
+type initialLegacyTestSource struct {
+	*fakeSource
+	confirm func(context.Context, int64) (renewalLease, error)
+}
+
+func (s *initialLegacyTestSource) renewDeadline(ctx context.Context, _ string, sequence int64, _ string) (renewalLease, error) {
+	return s.confirm(ctx, sequence)
+}
+
+func TestInitialLegacyConfirmationOrdersWithoutWaitingForHandlers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	base := &fakeSource{}
+	source := &initialLegacyTestSource{fakeSource: base}
+	firstHandler := make(chan struct{})
+	allConfirmed := make(chan struct{})
+	var mu sync.Mutex
+	var order []int64
+	var handlers int
+	now := time.Now()
+	for _, sequence := range []int64{3, 1, 2} {
+		deadline := now.Add(time.Duration(sequence+2) * 500 * time.Millisecond)
+		base.batch = append(base.batch, &Message{SequenceNumber: sequence, LockedUntil: deadline, localLockedUntil: deadline, localLeaseResponseRTT: 3 * time.Second, queue: "q", s: source})
+	}
+	source.confirm = func(call context.Context, sequence int64) (renewalLease, error) {
+		mu.Lock()
+		order = append(order, sequence)
+		mu.Unlock()
+		if sequence == 2 {
+			select {
+			case <-firstHandler:
+			case <-call.Done():
+				return renewalLease{}, call.Err()
+			}
+		}
+		if sequence == 3 {
+			close(allConfirmed)
+		}
+		return renewalLease{deadline: time.Now().Add(30 * time.Second)}, nil
+	}
+	base.completeFn = func(context.Context) error {
+		base.mu.Lock()
+		done := base.completeCalls == 3
+		base.mu.Unlock()
+		if done {
+			cancel()
+		}
+		return nil
+	}
+	err := newReceiver(source, "q", []ReceiverOption{WithConcurrency(3), WithPrefetch(3), WithAutoRenew()}).Run(ctx, func(call context.Context, message *Message) error {
+		if message.SequenceNumber == 1 {
+			close(firstHandler)
+			select {
+			case <-allConfirmed:
+			case <-call.Done():
+				return call.Err()
+			}
+		}
+		mu.Lock()
+		handlers++
+		mu.Unlock()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v", err)
+	}
+	if fmt.Sprint(order) != "[1 2 3]" || handlers != 3 {
+		t.Fatalf("confirmation order=%v handlers=%d", order, handlers)
+	}
+}
+
+func TestInitialBatchCapUsesOrderedFallback(t *testing.T) {
+	source := &initialBatchTestSource{fakeSource: &fakeSource{}}
+	source.initialFn = func(context.Context, []*Message) ([]initialRenewalResult, error) {
+		t.Fatal("over-cap batch must not be issued")
+		return nil, nil
+	}
+	receiver := newReceiver(source, "q", []ReceiverOption{WithAutoRenew()})
+	now := time.Now()
+	var messages []*Message
+	for i := 0; i <= MaxRenewBatch; i++ {
+		deadline := now.Add(2 * time.Second)
+		messages = append(messages, &Message{SequenceNumber: int64(i + 1), LockedUntil: deadline, localLockedUntil: deadline, localLeaseResponseRTT: 2 * time.Second, queue: "q", s: source})
+	}
+	plans, err := receiver.prepareInitialRenewals(context.Background(), messages, false)
+	if err != nil || len(plans) != len(messages) {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	for i, message := range messages {
+		plan := plans[message]
+		if plan.result != nil || plan.attemptDeadline.IsZero() || plan.done == nil || (i == 0) != (plan.previous == nil) {
+			t.Fatal("over-cap fallback lost its original watchdog or order")
+		}
+	}
+}
+
+func TestInitialBatchClientValidatesEveryAcknowledgement(t *testing.T) {
+	for _, name := range []string{"valid", "partial", "missing", "duplicate", "unknown", "missing-deadline", "malformed", "unauthenticated", "permission-denied", "unsupported"} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var request wire.RenewBatchRequest
+				if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				if len(request.Messages) != 3 {
+					t.Error("initial confirmation did not use all items")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(wire.ServerTimeHeader, strconv.FormatInt(time.Now().UnixNano()/int64(time.Millisecond), 10))
+				switch name {
+				case "unauthenticated":
+					w.WriteHeader(401)
+					_ = json.NewEncoder(w).Encode(wire.ErrorBody{Code: "unauthenticated"})
+					return
+				case "permission-denied":
+					w.WriteHeader(403)
+					_ = json.NewEncoder(w).Encode(wire.ErrorBody{Code: "permission_denied"})
+					return
+				case "unsupported":
+					w.WriteHeader(404)
+					_ = json.NewEncoder(w).Encode(wire.ErrorBody{Message: "no such path"})
+					return
+				case "malformed":
+					_, _ = w.Write([]byte(`{"results":`))
+					return
+				}
+				response := wire.RenewBatchResponse{}
+				for i := int64(1); i <= 3; i++ {
+					response.Results = append(response.Results, wire.SettleItemResult{SeqNumber: i, Ok: true, LockedUntilMs: time.Now().Add(30*time.Second).UnixNano() / int64(time.Millisecond)})
+				}
+				switch name {
+				case "partial":
+					response.Results[1].Ok = false
+					response.Results[1].LockedUntilMs = 0
+				case "missing":
+					response.Results = response.Results[:2]
+				case "duplicate":
+					response.Results[1].SeqNumber = 1
+				case "unknown":
+					response.Results[1].SeqNumber = 9
+				case "missing-deadline":
+					response.Results[1].LockedUntilMs = 0
+				}
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			client, err := Open(context.Background(), server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			messages := []*Message{client.Message("q", 1, "one"), client.Message("q", 2, "two"), client.Message("q", 3, "three")}
+			result, err := client.renewInitialBatch(context.Background(), "q", messages)
+			switch name {
+			case "valid", "partial":
+				if err != nil || len(result) != 3 {
+					t.Fatalf("results=%v err=%v", result, err)
+				}
+				for i, item := range result {
+					if name == "partial" && i == 1 {
+						if !errors.Is(item.err, ErrLockLost) {
+							t.Fatal("lost item was not fenced")
+						}
+						continue
+					}
+					if item.err != nil || item.lease.clockUnavailable || !item.lease.deadline.After(time.Now().Add(29*time.Second)) {
+						t.Fatalf("invalid confirmed result: %+v", item)
+					}
+				}
+			default:
+				if err == nil {
+					t.Fatal("invalid acknowledgement was accepted")
+				}
+				if name == "unsupported" && !errors.Is(err, ErrUnsupported) {
+					t.Fatalf("unsupported=%v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInitialBatchDuplicateInputCannotCreateCyclicFallback(t *testing.T) {
+	base := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(time.Second), queue: "q", s: base}
+	receiver := newReceiver(base, "q", []ReceiverOption{WithAutoRenew()})
+	_, err := receiver.prepareInitialRenewals(context.Background(), []*Message{message, message}, true)
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("duplicate input = %v", err)
+	}
+}
+
+func TestInitialLegacyGoexitReleasesFollowingConfirmation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	base := &fakeSource{}
+	source := &initialLegacyTestSource{fakeSource: base}
+	now := time.Now()
+	for i := int64(1); i <= 2; i++ {
+		deadline := now.Add(time.Duration(i+1) * time.Second)
+		base.batch = append(base.batch, &Message{SequenceNumber: i, LockedUntil: deadline, localLockedUntil: deadline, localLeaseResponseRTT: 2 * time.Second, queue: "q", s: source})
+	}
+	source.confirm = func(call context.Context, sequence int64) (renewalLease, error) {
+		if sequence == 1 {
+			runtime.Goexit()
+		}
+		return renewalLease{deadline: time.Now().Add(30 * time.Second)}, nil
+	}
+	base.completeFn = func(context.Context) error { cancel(); return nil }
+	var handled int64
+	err := newReceiver(source, "q", []ReceiverOption{WithAutoRenew(), WithConcurrency(2), WithPrefetch(2)}).Run(ctx, func(_ context.Context, message *Message) error {
+		if message.SequenceNumber != 2 {
+			t.Error("Goexit delivery reached handler")
+		}
+		handled++
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || handled != 1 {
+		t.Fatalf("Run=%v handlers=%d", err, handled)
 	}
 }
