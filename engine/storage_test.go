@@ -8560,6 +8560,40 @@ func TestRemoteExhaustedPreCommitBusyMapsToUnavailable(t *testing.T) {
 	if !errors.Is(execErr, ErrUnavailable) || errors.Is(execErr, ErrOutcomeUnknown) {
 		t.Fatalf("exhausted single-stmt SQLITE_BUSY err=%v, want ErrUnavailable (not ErrOutcomeUnknown)", execErr)
 	}
+	// Cover execFresh, queryFreshWrite (retryRemoteReturning), queryFresh, query, queryRowScan,
+	// and wrapExhaustedBusy pass-through/idempotency edges.
+	if _, err := rd.execFresh(ctx, "INSERT INTO messages(queue,enqueued_at,body) VALUES('q',1,x'')", func() []any { return nil }); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("execFresh SQLITE_BUSY err=%v, want ErrUnavailable", err)
+	}
+	if err := rd.queryFreshWrite(ctx, "INSERT INTO messages(queue,enqueued_at,body) VALUES('q',1,x'') RETURNING id", func() []any { return nil }, func(*sql.Rows) error { return nil }); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("queryFreshWrite SQLITE_BUSY err=%v, want ErrUnavailable", err)
+	}
+	if err := rd.queryFresh(ctx, "SELECT 1", func() []any { return nil }, func(*sql.Rows) error { return nil }); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("queryFresh SQLITE_BUSY err=%v, want ErrUnavailable", err)
+	}
+	if rows, err := rd.query(ctx, "SELECT 1"); err == nil {
+		rows.Close()
+		t.Fatal("query expected ErrUnavailable")
+	} else if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("query SQLITE_BUSY err=%v, want ErrUnavailable", err)
+	}
+	var dummy int
+	if err := rd.queryRowScan(ctx, []any{&dummy}, "SELECT 1"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("queryRowScan SQLITE_BUSY err=%v, want ErrUnavailable", err)
+	}
+	if wrapExhaustedBusy(nil) != nil {
+		t.Fatal("wrapExhaustedBusy(nil) should be nil")
+	}
+	if got := wrapExhaustedBusy(execErr); !errors.Is(got, ErrUnavailable) || got.Error() != execErr.Error() {
+		t.Fatalf("wrapExhaustedBusy should not double-wrap ErrUnavailable: %v", got)
+	}
+	plainErr := errors.New("other error")
+	if got := wrapExhaustedBusy(plainErr); !errors.Is(got, plainErr) || errors.Is(got, ErrUnavailable) {
+		t.Fatalf("wrapExhaustedBusy should leave non-busy error untouched: %v", got)
+	}
+	if got := execErr.Error(); !strings.Contains(got, ErrUnavailable.Error()) {
+		t.Fatalf("unavailableRemoteError.Error()=%q missing sentinel", got)
+	}
 }
 
 // TestRemoteSendConcurrencySublinearScaling enforces the non-linear concurrency
