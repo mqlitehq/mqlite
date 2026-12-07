@@ -60,8 +60,13 @@ var (
 	// ErrUnsupported: the BROKER does not serve this operation — an older broker that predates
 	// it. Distinct from ErrNotFound ("the queue/message does not exist"), which the same broker
 	// answers with a 404 too. A client can use it to fall back to an older equivalent.
-	ErrUnsupported           = errors.New("mqlite: operation not supported by this broker")
-	ErrClosed                = errors.New("mqlite: engine closed")
+	ErrUnsupported = errors.New("mqlite: operation not supported by this broker")
+	ErrClosed      = errors.New("mqlite: engine closed")
+	// ErrUnavailable reports a temporary capacity or contention rejection when
+	// the operation provably did not commit (for example, a full remote write
+	// admission queue). Distinct from ErrOutcomeUnknown, where the write may
+	// have applied and must be reconciled before retrying.
+	ErrUnavailable           = errors.New("mqlite: temporarily unavailable")
 	ErrMessageTooLarge       = errors.New("mqlite: message body exceeds max size")
 	ErrQueueNotEmpty         = errors.New("mqlite: queue still contains messages; drain all states before deleting")
 	ErrSubscriptionNotFound  = errors.New("mqlite: subscription not found")
