@@ -117,6 +117,7 @@ type filterEntry struct {
 	err          error
 	usesBodyText bool
 	usesBodyJSON bool
+	usesTime     bool
 }
 
 // compiledFilter returns the cached compiled program for a subscription, recompiling
@@ -134,6 +135,7 @@ func (e *Engine) compiledFilter(sub, exprStr string) *filterEntry {
 		err:          err,
 		usesBodyText: referencesVar(prog, "body_text"),
 		usesBodyJSON: referencesVar(prog, "body_json"),
+		usesTime:     referencesVar(prog, "enqueued_at") || referencesVar(prog, "visible_at"),
 	}
 	e.filterCache[sub] = ent
 	return ent

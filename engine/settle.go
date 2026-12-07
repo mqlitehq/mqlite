@@ -135,8 +135,119 @@ func (e *Engine) CompletedCounts() map[string]uint64 {
 	return out
 }
 
+const completeFastRemoteBatchSQL = `BEGIN;
+DELETE FROM messages WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id;
+INSERT OR REPLACE INTO settlement_receipts(lock_token,queue,seq_number,operation,args,created_at,expires_at)
+SELECT ?,?,?,?,?,?,? WHERE changes() > 0;
+COMMIT`
+
+func (e *Engine) completeFastRemote(ctx context.Context, queue string, seq int64, token string) error {
+	epoch := e.observationEpoch()
+	var deleted bool
+	err := e.db.queryFreshWrite(e.leaseWriteContext(ctx), completeFastRemoteBatchSQL, func() []any {
+		deleted = false
+		now := e.now()
+		return []any{
+			seq, queue, token, now, now,
+			token, queue, seq, "completed", "", now, boundedDeadlineMs(now, settlementTTLMs, 0),
+		}
+	}, func(rows *sql.Rows) error {
+		// Step 0: BEGIN (empty result set)
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Step 1: DELETE ... RETURNING id
+		if !rows.NextResultSet() {
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("mqlite: missing complete delete result set")
+		}
+		if rows.Next() {
+			var gotID int64
+			if err := rows.Scan(&gotID); err != nil {
+				return err
+			}
+			if gotID != seq || rows.Next() {
+				return fmt.Errorf("mqlite: unexpected complete delete result id=%d", gotID)
+			}
+			deleted = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Step 2: INSERT OR REPLACE settlement_receipts ...
+		if !rows.NextResultSet() {
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("mqlite: missing complete receipt result set")
+		}
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Step 3: COMMIT
+		if !rows.NextResultSet() {
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("mqlite: missing complete commit result set")
+		}
+		for rows.Next() {
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return err
+	}
+	if deleted {
+		e.recordMessage(queue, "completed", 1, epoch)
+		return nil
+	}
+	// DELETE matched 0 rows (and WHERE changes() > 0 wrote no receipt). Check
+	// for a live idempotent replay receipt on the read pool.
+	var replayed bool
+	err = e.db.queryFresh(ctx, `
+		SELECT 1 FROM settlement_receipts
+		 WHERE queue=? AND seq_number=? AND lock_token=? AND operation='completed' AND args='' AND expires_at>?
+		   AND EXISTS (SELECT 1 FROM queues q WHERE q.name=settlement_receipts.queue
+		               AND q.lifecycle_state='active' AND (q.expires_at=0 OR q.expires_at>?))`,
+		func() []any {
+			replayed = false
+			now := e.now()
+			return []any{queue, seq, token, now, now}
+		},
+		func(rows *sql.Rows) error {
+			if rows.Next() {
+				var one int
+				if err := rows.Scan(&one); err != nil {
+					return err
+				}
+				replayed = true
+			}
+			return rows.Err()
+		})
+	if err != nil {
+		return err
+	}
+	if replayed {
+		return nil
+	}
+	return ErrLockLost
+}
+
 // Complete removes a successfully-processed message while its lock lease is live.
 func (e *Engine) Complete(ctx context.Context, queue string, seq int64, token string) error {
+	if token == "" {
+		return ErrLockLost
+	}
+	if e.db.isRemoteHTTP() {
+		return e.completeFastRemote(ctx, queue, seq, token)
+	}
 	var removed int64
 	err := e.settleOp(ctx, queue, seq, token, "completed", "", func(ctx context.Context, tx *txn, now int64) (int64, error) {
 		res, err := tx.ExecContext(ctx,

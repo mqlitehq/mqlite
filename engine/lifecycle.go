@@ -116,10 +116,7 @@ func (e *Engine) checkQueueLiveTx(ctx context.Context, tx *txn, name string) (qu
 }
 
 func (e *Engine) invalidateLifecycle(name string) {
-	e.qmu.Lock()
-	delete(e.qcache, name)
-	e.qepoch++
-	e.qmu.Unlock()
+	e.invalidateTopology(name)
 	e.invalidateFilter(name)
 	e.note.notify(name)
 }
@@ -130,6 +127,20 @@ func (e *Engine) invalidateLifecycle(name string) {
 // absolute expiration. The indexed, bounded transition supplies restart-safe
 // physical cleanup and preserves the name until that cleanup commits.
 func (e *Engine) transitionExpiredSubscriptionsPass(ctx context.Context) (int, bool, error) {
+	if e.db.isRemoteHTTP() {
+		hasDue, err := e.remoteHasRows(ctx, `
+			SELECT EXISTS(
+			  SELECT 1 FROM queues
+			   WHERE kind='subscription' AND lifecycle_state='active'
+			     AND expires_at>0 AND expires_at<=?
+			)`, func() []any { return []any{e.now()} })
+		if err != nil {
+			return 0, false, err
+		}
+		if !hasDue {
+			return 0, false, nil
+		}
+	}
 	var names []string
 	err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
 		names = nil

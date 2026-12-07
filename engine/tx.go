@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // EngineTx is a transaction handle for same-DB transactional enqueue (§4.5).
@@ -147,8 +148,7 @@ func (e *Engine) Tx(ctx context.Context, fn func(*EngineTx) error) error {
 
 const resolveDirectTargetSQL = `
 	SELECT name,default_ttl_ms,dedup_window_ms,ordering_mode,expires_at
-	  FROM queues
-	 WHERE name=? AND lifecycle_state='active'
+	  FROM queues WHERE name=? AND lifecycle_state='active'
 	   AND (expires_at=0 OR expires_at>?)`
 
 const resolveTopicTargetsSQL = `
@@ -158,24 +158,43 @@ const resolveTopicTargetsSQL = `
 	   AND (q.expires_at=0 OR q.expires_at>?)
 	 ORDER BY s.subscription`
 
+// resolveTargetsRemoteSQL resolves either a direct active queue (is_sub=0) or
+// all active subscriptions for a topic (is_sub=1) in one round trip over HTTP
+// Hrana, avoiding a guaranteed direct-queue miss on every topic publish. Sorting
+// happens in Go so both UNION branches stay pure indexed seeks with no SQLite
+// temporary B-tree.
+const resolveTargetsRemoteSQL = `
+	SELECT 0 AS is_sub, name, default_ttl_ms, dedup_window_ms, ordering_mode, NULL AS filter_json, expires_at
+	  FROM queues
+	 WHERE name=? AND lifecycle_state='active'
+	   AND (expires_at=0 OR expires_at>?)
+	UNION ALL
+	SELECT 1 AS is_sub, q.name, q.default_ttl_ms, q.dedup_window_ms, q.ordering_mode, s.filter_json, q.expires_at
+	  FROM subscriptions s JOIN queues q ON q.name=s.subscription
+	 WHERE s.topic=? AND q.lifecycle_state='active'
+	   AND (q.expires_at=0 OR q.expires_at>?)`
+
 func (e *Engine) resolveTargetsTx(ctx context.Context, tx *txn, name string, now int64) ([]target, error) {
 	// Public creation keeps queue and topic names in one disjoint namespace, so a
 	// queue hit resolves the route completely. This read and every resulting insert
 	// share one transaction: deletion either follows this send, or this attempt sees
 	// no live target and writes nothing.
-	var q queueRow
+	if e.db.isRemoteHTTP() {
+		return e.resolveTargetsRemoteTx(ctx, tx, name, now)
+	}
+	var direct queueRow
 	var ordering string
 	err := tx.QueryRowContext(ctx, resolveDirectTargetSQL, name, now).Scan(
-		&q.name, &q.defaultTTLMs, &q.dedupWindowMs, &ordering, &q.expiresAtMs)
+		&direct.name, &direct.defaultTTLMs, &direct.dedupWindowMs, &ordering, &direct.expiresAtMs,
+	)
 	if err == nil {
-		q.ordering = OrderingMode(ordering)
-		q.lifecycleState = "active"
-		return []target{{name: q.name, queue: q}}, nil
+		direct.ordering = OrderingMode(ordering)
+		direct.lifecycleState = "active"
+		return []target{{name: direct.name, queue: direct}}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-
 	rows, err := tx.QueryContext(ctx, resolveTopicTargetsSQL, name, now)
 	if err != nil {
 		return nil, err
@@ -183,7 +202,6 @@ func (e *Engine) resolveTargetsTx(ctx context.Context, tx *txn, name string, now
 	var subs []target
 	for rows.Next() {
 		var q queueRow
-		var ordering string
 		var fj sql.NullString
 		if err := rows.Scan(&q.name, &q.defaultTTLMs, &q.dedupWindowMs, &ordering, &fj, &q.expiresAtMs); err != nil {
 			_ = rows.Close()
@@ -203,5 +221,42 @@ func (e *Engine) resolveTargetsTx(ctx context.Context, tx *txn, name string, now
 	if len(subs) == 0 {
 		return nil, ErrQueueNotFound
 	}
+	return subs, nil
+}
+
+func (e *Engine) resolveTargetsRemoteTx(ctx context.Context, tx *txn, name string, now int64) ([]target, error) {
+	rows, err := tx.QueryContext(ctx, resolveTargetsRemoteSQL, name, now, name, now)
+	if err != nil {
+		return nil, err
+	}
+	var subs []target
+	for rows.Next() {
+		var isSub int
+		var q queueRow
+		var ordering string
+		var fj sql.NullString
+		if err := rows.Scan(&isSub, &q.name, &q.defaultTTLMs, &q.dedupWindowMs, &ordering, &fj, &q.expiresAtMs); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		q.ordering = OrderingMode(ordering)
+		q.lifecycleState = "active"
+		if isSub == 0 {
+			_ = rows.Close()
+			return []target{{name: q.name, queue: q}}, nil
+		}
+		subs = append(subs, e.targetFor(q, fj))
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(subs) == 0 {
+		return nil, ErrQueueNotFound
+	}
+	sort.Slice(subs, func(i, j int) bool { return subs[i].name < subs[j].name })
 	return subs, nil
 }

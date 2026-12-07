@@ -924,10 +924,64 @@ func (e *Engine) mutateMessagesFresh(ctx context.Context, event, query string, b
 	return err
 }
 
+// remoteHasRows runs an indexed read-only EXISTS probe on the remote pool
+// without acquiring the single-writer admission permit.
+func (e *Engine) remoteHasRows(ctx context.Context, query string, buildArgs func() []any) (bool, error) {
+	var exists int
+	err := e.db.queryFresh(ctx, query, func() []any {
+		exists = 0
+		return buildArgs()
+	}, func(rows *sql.Rows) error {
+		if rows.Next() {
+			return rows.Scan(&exists)
+		}
+		return rows.Err()
+	})
+	return exists != 0, err
+}
+
 // mutateMessagesFreshQueues is mutateMessagesFresh plus the exact set of queues
 // changed by the confirmed transaction. Background wakeups use this result so a
 // queue that expired between candidate discovery and the mutation is not notified.
 func (e *Engine) mutateMessagesFreshQueues(ctx context.Context, event, query string, buildArgs func() []any) ([]string, error) {
+	if e.db.isRemoteHTTP() {
+		// Remote single-statement UPDATE/DELETE ... RETURNING executes and commits
+		// in one HTTP round trip rather than BEGIN + statement + COMMIT.
+		epoch := e.observationEpoch()
+		var touched []string
+		counts := make(map[eventKey]int64)
+		err := e.db.queryFreshWrite(ctx, query+` RETURNING queue,state`, func() []any {
+			touched = touched[:0]
+			for k := range counts {
+				delete(counts, k)
+			}
+			return buildArgs()
+		}, func(rows *sql.Rows) error {
+			seen := make(map[string]struct{})
+			for rows.Next() {
+				var queue, state string
+				if err := rows.Scan(&queue, &state); err != nil {
+					return err
+				}
+				counts[eventKey{queue, event}]++
+				if state == "dead_lettered" && event != "dead_lettered" {
+					counts[eventKey{queue, "dead_lettered"}]++
+				}
+				if _, ok := seen[queue]; !ok {
+					seen[queue] = struct{}{}
+					touched = append(touched, queue)
+				}
+			}
+			return rows.Err()
+		})
+		if err != nil {
+			return nil, err
+		}
+		for k, n := range counts {
+			e.recordMessage(k.queue, k.event, n, epoch)
+		}
+		return touched, nil
+	}
 	var touched []string
 	err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
 		touched = touched[:0]
@@ -1034,9 +1088,9 @@ func storageQueryOperation(query string) string {
 	return "read"
 }
 
-// queryFreshWrite applies issued-write acknowledgement rules to UPDATE RETURNING.
+// queryFreshWrite applies issued-write acknowledgement rules to returning writes.
 func (d *db) queryFreshWrite(ctx context.Context, q string, args func() []any, scan func(*sql.Rows) error) error {
-	ctx, a := startStorage(ctx, storageQueryOperation(q))
+	ctx, a := startStorage(ctx, "write")
 	err := d.queryFreshWriteUnobserved(ctx, q, args, scan)
 	d.finishStorage(a, err)
 	return err

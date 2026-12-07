@@ -40,7 +40,8 @@ type Engine struct {
 
 	qmu    sync.RWMutex
 	qcache map[string]queueRow
-	qepoch uint64 // invalidates cache fills racing metadata changes
+	tcache map[string][]target // remote topic routing cache, fenced in SQL on every fast write
+	qepoch uint64              // invalidates cache fills racing metadata changes
 
 	filterMu    sync.Mutex              // guards filterCache
 	filterCache map[string]*filterEntry // compiled subscription filters, keyed by subscription
@@ -152,6 +153,7 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		closed:           make(chan struct{}),
 		lifecycleWake:    make(chan struct{}, 1),
 		qcache:           map[string]queueRow{},
+		tcache:           map[string][]target{},
 		filterCache:      map[string]*filterEntry{},
 		maxMsgBytes:      maxMsg,
 		maxSubscriptions: maxSubscriptions,
@@ -319,14 +321,12 @@ func (e *Engine) CreateQueue(ctx context.Context, name string, cfg QueueConfig) 
 		return e.createQueueTx(ctx, tx, name, cfg, true, false, 0, now)
 	}); err != nil {
 		if errors.Is(err, ErrOutcomeUnknown) {
+			e.invalidateTopology(name)
 			e.fenceUncertainObservation()
 		}
 		return err
 	}
-	e.qmu.Lock()
-	delete(e.qcache, name)
-	e.qepoch++
-	e.qmu.Unlock()
+	e.invalidateTopology(name)
 	return nil
 }
 
@@ -609,14 +609,12 @@ func (e *Engine) SubscribeWithOptions(ctx context.Context, topic, name string, f
 		return err
 	}); err != nil {
 		if errors.Is(err, ErrOutcomeUnknown) {
+			e.invalidateTopology(name)
 			e.fenceUncertainObservation()
 		}
 		return err
 	}
-	e.qmu.Lock()
-	delete(e.qcache, name)
-	e.qepoch++
-	e.qmu.Unlock()
+	e.invalidateTopology(name)
 	// A re-subscribe may have changed the filter — drop any cached program so the
 	// next publish recompiles from the freshly stored expression.
 	e.invalidateFilter(name)
@@ -1054,6 +1052,31 @@ func (e *Engine) send(ctx context.Context, name string, ms []OutMessage, atMs in
 	return seqs, err
 }
 
+func (e *Engine) invalidateTopology(name string) {
+	e.qmu.Lock()
+	if name != "" {
+		delete(e.qcache, name)
+	}
+	e.tcache = map[string][]target{}
+	e.qepoch++
+	e.qmu.Unlock()
+}
+
+func (e *Engine) rememberRemoteTargets(name string, targets []target, epoch uint64) {
+	if !e.db.isRemoteHTTP() || len(targets) == 0 {
+		return
+	}
+	copied := append([]target(nil), targets...)
+	e.qmu.Lock()
+	if e.qepoch == epoch {
+		if e.tcache == nil {
+			e.tcache = map[string][]target{}
+		}
+		e.tcache[name] = copied
+	}
+	e.qmu.Unlock()
+}
+
 // sendTracked is send with per-message dedup-conflict tracking. conflicts[i] is true
 // only when message i was rejected by a dedup conflict (same id, different body) —
 // distinct from a 0 seq because the message matched no subscription filter, which is
@@ -1068,9 +1091,21 @@ func (e *Engine) sendTracked(ctx context.Context, name string, ms []OutMessage, 
 			return nil, nil, fmt.Errorf("%w: %d > %d bytes", ErrMessageTooLarge, len(ms[i].Body), e.maxMsgBytes)
 		}
 	}
+	if e.db.isRemoteHTTP() && len(ms) == 1 {
+		if seq, handled, err := e.trySendOneFastRemote(ctx, name, ms[0], atMs, forced); handled {
+			if err != nil {
+				return nil, nil, err
+			}
+			return []int64{seq}, []bool{false}, nil
+		}
+	}
 	seqs := make([]int64, len(ms))
 	conflicts := make([]bool, len(ms))
 	woke := map[string]bool{}
+	var resolvedTargets []target
+	e.qmu.RLock()
+	routeEpoch := e.qepoch
+	e.qmu.RUnlock()
 
 	err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
 		// A publish has one timestamp across every message copy. Remote transaction
@@ -1081,6 +1116,7 @@ func (e *Engine) sendTracked(ctx context.Context, name string, ms []OutMessage, 
 		if err != nil {
 			return err
 		}
+		resolvedTargets = targets
 		// reset per-attempt accumulators (inTx may retry the whole closure).
 		for i := range seqs {
 			seqs[i] = 0
@@ -1151,6 +1187,7 @@ func (e *Engine) sendTracked(ctx context.Context, name string, ms []OutMessage, 
 	if err != nil {
 		return nil, nil, err
 	}
+	e.rememberRemoteTargets(name, resolvedTargets, routeEpoch)
 	for q := range woke {
 		e.note.notify(q)
 	}
@@ -1160,10 +1197,11 @@ func (e *Engine) sendTracked(ctx context.Context, name string, ms []OutMessage, 
 // target is a concrete deliverable queue name plus an optional compiled filter.
 // entry is nil for a plain queue or an empty filter (match all).
 type target struct {
-	name   string
-	queue  queueRow
-	entry  *filterEntry
-	fanout bool // topic target: expiry skips this target instead of failing the publish
+	name       string
+	queue      queueRow
+	entry      *filterEntry
+	filterJSON string // raw stored filter_json ("" for NULL/empty); used to fence remote fast send
+	fanout     bool   // topic target: expiry skips this target instead of failing the publish
 }
 
 // targetFor builds a fan-out target from a subscription row, compiling and caching
@@ -1171,6 +1209,7 @@ type target struct {
 func (e *Engine) targetFor(q queueRow, fj sql.NullString) target {
 	t := target{name: q.name, queue: q, fanout: true}
 	if fj.Valid && fj.String != "" {
+		t.filterJSON = fj.String
 		var f Filter
 		if json.Unmarshal([]byte(fj.String), &f) == nil && f.Expr != "" {
 			t.entry = e.compiledFilter(q.name, f.Expr)

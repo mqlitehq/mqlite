@@ -209,6 +209,22 @@ func (e *Engine) distinctQueues(ctx context.Context, where string) []string {
 
 // reapLocks reclaims expired locks: redeliver, or dead-letter once over max (§5.2 reaper).
 func (e *Engine) reapLocks(ctx context.Context) {
+	if e.db.isRemoteHTTP() {
+		hasDue, err := e.remoteHasRows(ctx, `
+			SELECT EXISTS(
+			  SELECT 1 FROM messages
+			   WHERE state='locked' AND locked_until<=?
+			     AND queue IN (SELECT name FROM queues
+			                    WHERE lifecycle_state='active' AND (expires_at=0 OR expires_at>?))
+			)`, func() []any { now := e.now(); return []any{now, now} })
+		if err != nil {
+			e.maintenanceFailure(ctx, "reclaim_locks", err)
+			return
+		}
+		if !hasDue {
+			return
+		}
+	}
 	qs, err := e.mutateMessagesFreshQueues(ctx, "lock_expired", `
 		UPDATE messages SET
 		    state = CASE WHEN delivery_count >= (SELECT max_delivery_count FROM queues WHERE name=messages.queue)
@@ -231,6 +247,22 @@ func (e *Engine) reapLocks(ctx context.Context) {
 
 // activateScheduled flips scheduled messages whose visible_at has arrived.
 func (e *Engine) activateScheduled(ctx context.Context) {
+	if e.db.isRemoteHTTP() {
+		hasDue, err := e.remoteHasRows(ctx, `
+			SELECT EXISTS(
+			  SELECT 1 FROM messages
+			   WHERE state='scheduled' AND visible_at<=?
+			     AND queue IN (SELECT name FROM queues
+			                    WHERE lifecycle_state='active' AND (expires_at=0 OR expires_at>?))
+			)`, func() []any { now := e.now(); return []any{now, now} })
+		if err != nil {
+			e.maintenanceFailure(ctx, "activate_scheduled", err)
+			return
+		}
+		if !hasDue {
+			return
+		}
+	}
 	qs, err := e.mutateMessagesFreshQueues(ctx, "activated",
 		`UPDATE messages SET state='active' WHERE state='scheduled' AND visible_at<=?
 		 AND queue IN (SELECT name FROM queues
@@ -251,6 +283,22 @@ func (e *Engine) activateScheduled(ctx context.Context) {
 // before it ever activates is dead-lettered now, not only after activation
 // (MQLITE-61; the discard branch always had it).
 func (e *Engine) expireTTL(ctx context.Context) {
+	if e.db.isRemoteHTTP() {
+		hasDue, err := e.remoteHasRows(ctx, `
+			SELECT EXISTS(
+			  SELECT 1 FROM messages
+			   WHERE expires_at>0 AND expires_at<=? AND state IN ('active','locked','deferred','scheduled')
+			     AND queue IN (SELECT name FROM queues WHERE lifecycle_state='active'
+			                    AND (expires_at=0 OR expires_at>?))
+			)`, func() []any { now := e.now(); return []any{now, now} })
+		if err != nil {
+			e.maintenanceFailure(ctx, "expire_to_dlq", err)
+			return
+		}
+		if !hasDue {
+			return
+		}
+	}
 	if err := e.mutateMessagesFresh(ctx, "dead_lettered", `
 			UPDATE messages SET state='dead_lettered', dead_letter_reason='TTLExpired',
 		    locked_until=0, lock_token=NULL
