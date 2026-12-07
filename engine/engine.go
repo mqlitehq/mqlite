@@ -859,20 +859,27 @@ func (e *Engine) loadQueue(ctx context.Context, name string) (queueRow, error) {
 		if ok {
 			return q, queueLiveAt(q, e.now())
 		}
-		var dle int
-		var ordering string
-		err := e.db.queryRowScan(ctx,
-			[]any{&q.name, &q.kind, &q.lockDurationMs, &q.maxDeliveryCount, &q.defaultTTLMs, &dle, &q.dedupWindowMs, &ordering,
-				&q.dlqMaxAgeMs, &q.dlqMaxCount, &q.dlqMaxBytes, &q.lifecycleState, &q.expiresAtMs},
-			`SELECT `+queueSelectColumns+` FROM queues WHERE name=?`, name)
-		if errors.Is(err, sql.ErrNoRows) {
-			return queueRow{}, ErrQueueNotFound
+		if remoteQ, handled, err := e.loadQueueRemote(ctx, name); handled {
+			if err != nil {
+				return queueRow{}, err
+			}
+			q = remoteQ
+		} else {
+			var dle int
+			var ordering string
+			err := e.db.queryRowScan(ctx,
+				[]any{&q.name, &q.kind, &q.lockDurationMs, &q.maxDeliveryCount, &q.defaultTTLMs, &dle, &q.dedupWindowMs, &ordering,
+					&q.dlqMaxAgeMs, &q.dlqMaxCount, &q.dlqMaxBytes, &q.lifecycleState, &q.expiresAtMs},
+				`SELECT `+queueSelectColumns+` FROM queues WHERE name=?`, name)
+			if errors.Is(err, sql.ErrNoRows) {
+				return queueRow{}, ErrQueueNotFound
+			}
+			if err != nil {
+				return queueRow{}, err
+			}
+			q.deadLetterOnExp = dle != 0
+			q.ordering = OrderingMode(ordering)
 		}
-		if err != nil {
-			return queueRow{}, err
-		}
-		q.deadLetterOnExp = dle != 0
-		q.ordering = OrderingMode(ordering)
 		if err := queueLiveAt(q, e.now()); err != nil {
 			return queueRow{}, err
 		}
