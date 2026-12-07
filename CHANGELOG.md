@@ -12,6 +12,22 @@ upgrade notes before replacing a broker.
 
 ## Unreleased
 
+### Protect managed Receiver leases under high WAN RTT
+
+- Return `X-Mqlite-Server-Elapsed-Ms`, a monotonic lower bound on broker
+  processing time before the clock stamp, and expose it via CORS. The managed Go
+  client deducts valid elapsed values from lease clock uncertainty while keeping
+  the full measured RPC duration for renewal scheduling and request budgets.
+- Give managed Complete/Abandon confirmation a shared 30-second total budget
+  from handler return (up to fifteen seconds per request), reporting exhausted
+  transient confirmation as `ErrOutcomeUnknown` while retaining the final cause.
+- With auto-renew enabled, finish a healthy in-flight renewal before handoff and
+  continue renewing through bounded terminal settlement confirmation, resolving
+  any post-commit renewal loss through the exact settlement outcome.
+- Confirm prefetched deliveries requiring an initial lease fence together in one
+  fenced `RenewBatch` call before dispatching handlers, keeping the earliest
+  original watchdog and bounded ordered fallback on older brokers.
+
 ## v0.4.3 — 2026-11-17
 
 Published with maintainer-approved bounded qualification. The planned 24/48-hour
