@@ -240,3 +240,128 @@ func TestExecuteIndependentPipelineBatchBusyClassification(t *testing.T) {
 		t.Fatalf("batch 2 err = %v, want untyped non-retryable error when ROLLBACK failed", res[2].Err)
 	}
 }
+
+func TestExecuteIndependentPipelineValidationAndErrorEdges(t *testing.T) {
+	var hits atomic.Int32
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch mode.Load() {
+		case 1:
+			http.Error(w, "upstream failure", http.StatusInternalServerError)
+		case 2:
+			// Non-SQLITE_BUSY step error + malformed response payload.
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"baton":    nil,
+				"base_url": nil,
+				"results": []any{
+					map[string]any{
+						"type": "error",
+						"error": map[string]any{
+							"message": "constraint failed",
+							"code":    "SQLITE_CONSTRAINT",
+						},
+					},
+					map[string]any{"type": "ok", "response": map[string]any{"type": "close"}},
+				},
+			})
+		case 3:
+			// Invalid batch result payload triggers InvalidAcknowledgementError.
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"baton":    nil,
+				"base_url": nil,
+				"results": []any{
+					map[string]any{
+						"type": "ok",
+						"response": map[string]any{
+							"type":   "batch",
+							"result": "not-an-object",
+						},
+					},
+					map[string]any{"type": "ok", "response": map[string]any{"type": "close"}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	newExec := func() PipelineExecutor {
+		raw := Connect(srv.URL, "", "", false, "", NewCleanupManager())
+		t.Cleanup(func() { _ = raw.Close() })
+		return raw.(PipelineExecutor)
+	}
+	exec := newExec()
+
+	// Empty pipeline returns nil with zero HTTP traffic.
+	res, err := exec.ExecuteIndependentPipeline(context.Background(), nil)
+	if err != nil || res != nil || hits.Load() != 0 {
+		t.Fatalf("empty pipeline res=%v err=%v hits=%d", res, err, hits.Load())
+	}
+
+	// Batch with <2 steps fails before sending HTTP.
+	if _, err := exec.ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{Batch: []PipelineStmt{{SQL: "BEGIN"}}},
+	}); err == nil || hits.Load() != 0 {
+		t.Fatalf("short batch err=%v hits=%d, want pre-request error", err, hits.Load())
+	}
+
+	// Unsupported argument type fails cleanly for both single stmt and batch step.
+	if _, err := exec.ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "SELECT ?", Args: []any{struct{}{}}},
+	}); err == nil || hits.Load() != 0 {
+		t.Fatalf("bad single arg err=%v hits=%d, want pre-request error", err, hits.Load())
+	}
+	if _, err := exec.ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{Batch: []PipelineStmt{
+			{SQL: "BEGIN"},
+			{SQL: "SELECT ?", Args: []any{struct{}{}}},
+			{SQL: "COMMIT"},
+		}},
+	}); err == nil || hits.Load() != 0 {
+		t.Fatalf("bad batch arg err=%v hits=%d, want pre-request error", err, hits.Load())
+	}
+
+	// Transport/HTTP 500 error returns wrapped error.
+	mode.Store(1)
+	if _, err := newExec().ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "SELECT 1", WantRows: true},
+	}); err == nil {
+		t.Fatal("expected HTTP 500 error")
+	}
+
+	// Non-SQLITE_BUSY step error is returned untyped (not retryable SQLITE_BUSY).
+	mode.Store(2)
+	res, err = newExec().ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "INSERT INTO t VALUES (1)", WantRows: true},
+	})
+	if err != nil || len(res) != 1 || res[0].Err == nil {
+		t.Fatalf("non-busy step res=%+v err=%v", res, err)
+	}
+	var coded interface{ Code() int }
+	if errors.As(res[0].Err, &coded) {
+		t.Fatalf("SQLITE_CONSTRAINT must not be classified as retryable busy: %v", res[0].Err)
+	}
+
+	// Malformed batch result triggers InvalidAcknowledgementError.
+	mode.Store(3)
+	if _, err := newExec().ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{Batch: []PipelineStmt{{SQL: "BEGIN"}, {SQL: "COMMIT"}}},
+	}); err == nil {
+		t.Fatal("expected malformed batch acknowledgement error")
+	}
+
+	// Direct unit tests for classifyPipelineBatchError fallback branches.
+	fb := errors.New("fallback")
+	if got := classifyPipelineBatchError(json.RawMessage("{"), 2, fb); !errors.Is(got, fb) {
+		t.Fatalf("malformed JSON returned %v, want fallback", got)
+	}
+	noErrBatch, _ := json.Marshal(hrana.BatchResult{
+		StepResults: make([]*hrana.StmtResult, 3),
+		StepErrors:  make([]*hrana.Error, 3),
+	})
+	if got := classifyPipelineBatchError(noErrBatch, 2, fb); !errors.Is(got, fb) {
+		t.Fatalf("no-error batch returned %v, want fallback", got)
+	}
+}
