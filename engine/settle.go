@@ -135,118 +135,21 @@ func (e *Engine) CompletedCounts() map[string]uint64 {
 	return out
 }
 
-const completeFastRemoteBatchSQL = `BEGIN;
-DELETE FROM messages WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id;
-INSERT OR REPLACE INTO settlement_receipts(lock_token,queue,seq_number,operation,args,created_at,expires_at)
-SELECT ?,?,?,?,?,?,? WHERE changes() > 0;
-COMMIT`
-
-func (e *Engine) completeFastRemote(ctx context.Context, queue string, seq int64, token string) error {
-	epoch := e.observationEpoch()
-	var deleted bool
-	err := e.db.queryFreshWrite(e.leaseWriteContext(ctx), completeFastRemoteBatchSQL, func() []any {
-		deleted = false
-		now := e.now()
-		return []any{
-			seq, queue, token, now, now,
-			token, queue, seq, "completed", "", now, boundedDeadlineMs(now, settlementTTLMs, 0),
-		}
-	}, func(rows *sql.Rows) error {
-		// Step 0: BEGIN (empty result set)
-		for rows.Next() {
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		// Step 1: DELETE ... RETURNING id
-		if !rows.NextResultSet() {
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			return fmt.Errorf("mqlite: missing complete delete result set")
-		}
-		if rows.Next() {
-			var gotID int64
-			if err := rows.Scan(&gotID); err != nil {
-				return err
-			}
-			if gotID != seq || rows.Next() {
-				return fmt.Errorf("mqlite: unexpected complete delete result id=%d", gotID)
-			}
-			deleted = true
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		// Step 2: INSERT OR REPLACE settlement_receipts ...
-		if !rows.NextResultSet() {
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			return fmt.Errorf("mqlite: missing complete receipt result set")
-		}
-		for rows.Next() {
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		// Step 3: COMMIT
-		if !rows.NextResultSet() {
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			return fmt.Errorf("mqlite: missing complete commit result set")
-		}
-		for rows.Next() {
-		}
-		return rows.Err()
-	})
-	if err != nil {
-		return err
-	}
-	if deleted {
-		e.recordMessage(queue, "completed", 1, epoch)
-		return nil
-	}
-	// DELETE matched 0 rows (and WHERE changes() > 0 wrote no receipt). Check
-	// for a live idempotent replay receipt on the read pool.
-	var replayed bool
-	err = e.db.queryFresh(ctx, `
-		SELECT 1 FROM settlement_receipts
-		 WHERE queue=? AND seq_number=? AND lock_token=? AND operation='completed' AND args='' AND expires_at>?
-		   AND EXISTS (SELECT 1 FROM queues q WHERE q.name=settlement_receipts.queue
-		               AND q.lifecycle_state='active' AND (q.expires_at=0 OR q.expires_at>?))`,
-		func() []any {
-			replayed = false
-			now := e.now()
-			return []any{queue, seq, token, now, now}
-		},
-		func(rows *sql.Rows) error {
-			if rows.Next() {
-				var one int
-				if err := rows.Scan(&one); err != nil {
-					return err
-				}
-				replayed = true
-			}
-			return rows.Err()
-		})
-	if err != nil {
-		return err
-	}
-	if replayed {
-		return nil
-	}
-	return ErrLockLost
-}
-
 // Complete removes a successfully-processed message while its lock lease is live.
 func (e *Engine) Complete(ctx context.Context, queue string, seq int64, token string) error {
 	if token == "" {
 		return ErrLockLost
 	}
 	if e.db.isRemoteHTTP() {
-		return e.completeFastRemote(ctx, queue, seq, token)
+		if _, handled, err := e.tryFastSettleRemote(ctx, &settleFastPlan{
+			kind:  settleOpComplete,
+			queue: queue,
+			seq:   seq,
+			token: token,
+			op:    "completed",
+		}); handled {
+			return err
+		}
 	}
 	var removed int64
 	err := e.settleOp(ctx, queue, seq, token, "completed", "", func(ctx context.Context, tx *txn, now int64) (int64, error) {
@@ -277,7 +180,21 @@ func (e *Engine) Abandon(ctx context.Context, queue string, seq int64, token str
 	}
 	// The delay is part of the request's identity: replaying Abandon with a DIFFERENT delay is a
 	// different request, not a lost-response retry, and must not inherit the first one's success.
-	err := e.settleOp(ctx, queue, seq, token, "abandoned", settleArgs(strconv.FormatInt(delayMs, 10)), func(ctx context.Context, tx *txn, now int64) (int64, error) {
+	argsHash := settleArgs(strconv.FormatInt(delayMs, 10))
+	if token != "" && e.db.isRemoteHTTP() {
+		if _, handled, err := e.tryFastSettleRemote(ctx, &settleFastPlan{
+			kind:     settleOpAbandon,
+			queue:    queue,
+			seq:      seq,
+			token:    token,
+			delayMs:  delayMs,
+			op:       "abandoned",
+			argsHash: argsHash,
+		}); handled {
+			return err
+		}
+	}
+	err := e.settleOp(ctx, queue, seq, token, "abandoned", argsHash, func(ctx context.Context, tx *txn, now int64) (int64, error) {
 		if now > math.MaxInt64-delayMs {
 			// Reject an overflowing new effect without altering its live token.
 			// An already-settled token must instead reach settleOp's receipt
@@ -339,7 +256,22 @@ func (e *Engine) Reject(ctx context.Context, queue string, seq int64, token, rea
 	// of the DLQ, and a replay that changed them would report success while keeping the old text.
 	// Encoded AFTER the default is applied, so Reject(…, "") and Reject(…, ReasonAppRequested) are
 	// correctly the same request.
-	return e.settleOp(ctx, queue, seq, token, "dead_lettered", settleArgs(reason, desc), func(ctx context.Context, tx *txn, now int64) (int64, error) {
+	argsHash := settleArgs(reason, desc)
+	if token != "" && e.db.isRemoteHTTP() {
+		if _, handled, err := e.tryFastSettleRemote(ctx, &settleFastPlan{
+			kind:     settleOpReject,
+			queue:    queue,
+			seq:      seq,
+			token:    token,
+			reason:   reason,
+			desc:     desc,
+			op:       "dead_lettered",
+			argsHash: argsHash,
+		}); handled {
+			return err
+		}
+	}
+	return e.settleOp(ctx, queue, seq, token, "dead_lettered", argsHash, func(ctx context.Context, tx *txn, now int64) (int64, error) {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE messages SET state='dead_lettered', locked_until=0, lock_token=NULL,
 			    dead_letter_reason=?, dead_letter_description=?
@@ -354,6 +286,17 @@ func (e *Engine) Reject(ctx context.Context, queue string, seq int64, token, rea
 
 // Defer sets a message aside; it is later retrieved by seq via ReceiveDeferred.
 func (e *Engine) Defer(ctx context.Context, queue string, seq int64, token string) error {
+	if token != "" && e.db.isRemoteHTTP() {
+		if _, handled, err := e.tryFastSettleRemote(ctx, &settleFastPlan{
+			kind:  settleOpDefer,
+			queue: queue,
+			seq:   seq,
+			token: token,
+			op:    "deferred",
+		}); handled {
+			return err
+		}
+	}
 	return e.settleOp(ctx, queue, seq, token, "deferred", "", func(ctx context.Context, tx *txn, now int64) (int64, error) {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE messages SET state='deferred', locked_until=0, lock_token=NULL
@@ -371,6 +314,32 @@ func (e *Engine) Renew(ctx context.Context, queue string, seq int64, token strin
 	q, err := e.loadQueue(ctx, queue)
 	if err != nil {
 		return err
+	}
+	if token != "" && e.db.isRemoteHTTP() {
+		items := []SettleItem{{SeqNumber: seq, LockToken: token}}
+		result, permit, handled, err := e.coalesceRenewals(ctx, queue, q, items)
+		defer permit.finish()
+		if handled {
+			if err != nil {
+				return err
+			}
+			if len(result) > 0 && result[0].Ok {
+				return nil
+			}
+			return ErrLockLost
+		}
+		if permit != nil {
+			deadlines, err := e.renewBatchStatement(e.renewWriteContext(ctx), queue, q, items, func(qctx context.Context, query string, args func() []any, scan func(*sql.Rows) error) error {
+				return e.db.queryFreshWriteWithPermit(qctx, permit, query, args, scan)
+			})
+			if err != nil {
+				return err
+			}
+			if res := renewalResults(items, deadlines); len(res) > 0 && res[0].Ok {
+				return nil
+			}
+			return ErrLockLost
+		}
 	}
 	// execFresh, not exec: a remote retry backs off, so a deadline computed once — before the
 	// loop — could commit a lease that has already expired by the time the write that actually
@@ -512,10 +481,14 @@ func (e *Engine) RenewBatch(ctx context.Context, queue string, items []SettleIte
 		return nil, err
 	}
 
-	if result, err, handled := e.coalesceRenewals(ctx, queue, q, items); handled {
+	result, permit, handled, err := e.coalesceRenewals(ctx, queue, q, items)
+	defer permit.finish()
+	if handled {
 		return result, err
 	}
-	deadlines, err := e.renewBatchStatement(e.renewWriteContext(ctx), queue, q, rows, e.db.queryFreshWrite)
+	deadlines, err := e.renewBatchStatement(e.renewWriteContext(ctx), queue, q, rows, func(qctx context.Context, query string, args func() []any, scan func(*sql.Rows) error) error {
+		return e.db.queryFreshWriteWithPermit(qctx, permit, query, args, scan)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -650,6 +623,17 @@ func (e *Engine) CompleteBatch(ctx context.Context, queue string, items []Settle
 	rows := fencible(items)
 	if len(rows) == 0 {
 		return out, nil
+	}
+	if e.db.isRemoteHTTP() && len(rows) <= settleChunk {
+		if fastOut, handled, err := e.tryFastSettleRemote(ctx, &settleFastPlan{
+			kind:  settleOpCompleteBatch,
+			queue: queue,
+			op:    "completed",
+			items: items,
+			rows:  rows,
+		}); handled {
+			return fastOut, err
+		}
 	}
 
 	settled := make(map[string]bool, len(rows))  // (seq, token) pairs this call actually deleted

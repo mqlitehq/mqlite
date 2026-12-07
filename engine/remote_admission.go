@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/mqlitehq/mqlite/internal/libsqlcompat"
 )
 
 // remoteWriter serializes this owner's remote write attempts before they occupy
@@ -16,20 +18,21 @@ import (
 // background maintenance, each with bounded bursts so no tier can starve.
 // Active SQL cannot be preempted.
 type remoteWriter struct {
-	mu          sync.Mutex
-	closed      bool
-	held        bool
-	urgentBurst int
-	renewBurst  int
-	normalBurst int
-	maxWaiters  int // 0 -> defaultMaxRemoteWriteWaiters
-	waiters     int // invariant: renew.Len() + urgent.Len() + normal.Len() + background.Len()
-	normal      list.List
-	urgent      list.List
-	renew       list.List
-	background  list.List
-	renewGroups int // bounded short-lived owners of pending coalesced renewals
-	sendGroups  int // bounded short-lived owners of pending pipelined fast sends
+	mu           sync.Mutex
+	closed       bool
+	held         bool
+	urgentBurst  int
+	renewBurst   int
+	normalBurst  int
+	maxWaiters   int // 0 -> defaultMaxRemoteWriteWaiters
+	waiters      int // invariant: renew.Len() + urgent.Len() + normal.Len() + background.Len()
+	normal       list.List
+	urgent       list.List
+	renew        list.List
+	background   list.List
+	renewGroups  int // bounded short-lived owners of pending coalesced renewals
+	sendGroups   int // bounded short-lived owners of pending pipelined fast sends
+	settleGroups int // bounded short-lived owners of pending pipelined urgent settlements
 }
 
 const (
@@ -45,6 +48,7 @@ type remoteWriteWaiter struct {
 	granted bool
 	renewal *renewalGroup // nil for ordinary caller-owned attempts
 	send    *sendGroup    // nil for non-pipelined writes
+	settle  *settleGroup  // nil for non-pipelined settlements
 }
 
 type leaseWritePriorityKey struct{}
@@ -373,6 +377,86 @@ func (d *db) remoteReturningWriteWithPermit(ctx context.Context, permit *preAcqu
 		}
 		return d.remoteReturningAttempt(ctx, query, buildArgs, scan)
 	})
+}
+
+// remotePipelineWriteWithPermit executes one independent Hrana statement or
+// transactional batch in a single HTTP round trip using ExecuteIndependentPipeline.
+// buildStmt runs after acquiring the writer permit and SQL lease on every attempt
+// so timestamps stay fresh across retries. Returning handled=false with err=nil
+// signals a safe pre-SQL fallback to the caller's transactional path.
+func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcquiredRemoteWrite, buildStmt func() (libsqlcompat.PipelineStmt, bool)) (libsqlcompat.PipelineStepResult, bool, error) {
+	if permit == nil {
+		if !d.enter() {
+			return libsqlcompat.PipelineStepResult{}, true, ErrClosed
+		}
+		defer d.inFlight.Done()
+	} else {
+		defer permit.finish()
+	}
+
+	var out libsqlcompat.PipelineStepResult
+	handled := true
+	firstAttempt := true
+	err := d.retryRemoteReturning(ctx, func() (bool, bool, error) {
+		var release func()
+		if permit != nil && firstAttempt {
+			firstAttempt = false
+			release = permit.releasePermit
+		} else {
+			firstAttempt = false
+			var err error
+			release, err = d.writer.acquire(ctx)
+			if err != nil {
+				return false, false, err
+			}
+		}
+		defer release()
+
+		conn, err := d.sql.Conn(ctx)
+		if err != nil {
+			return false, false, err
+		}
+		defer conn.Close()
+
+		stmt, ok := buildStmt()
+		if !ok {
+			handled = false
+			return false, false, nil
+		}
+		if ctxErr := checkCtx(ctx); ctxErr != nil {
+			return false, false, ctxErr
+		}
+
+		var stepResults []libsqlcompat.PipelineStepResult
+		rawErr := conn.Raw(func(driverConn any) error {
+			exec, ok := driverConn.(libsqlcompat.PipelineExecutor)
+			if !ok {
+				return errSendPipelineUnsupported
+			}
+			var execErr error
+			stepResults, execErr = exec.ExecuteIndependentPipeline(ctx, []libsqlcompat.PipelineStmt{stmt})
+			return execErr
+		})
+		if errors.Is(rawErr, errSendPipelineUnsupported) {
+			handled = false
+			return false, false, nil
+		}
+		if rawErr != nil {
+			return true, false, rawErr
+		}
+		if len(stepResults) != 1 {
+			return true, true, fmt.Errorf("mqlite: pipeline returned %d results for 1 statement", len(stepResults))
+		}
+		if stepResults[0].Err != nil {
+			return true, false, stepResults[0].Err
+		}
+		out = stepResults[0]
+		return true, true, nil
+	})
+	if !handled {
+		return libsqlcompat.PipelineStepResult{}, false, nil
+	}
+	return out, true, err
 }
 
 // The caller has already registered the operation's Close owner. Every retry
