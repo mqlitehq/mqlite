@@ -43,6 +43,9 @@ type Engine struct {
 	tcache map[string][]target // remote topic routing cache, fenced in SQL on every fast write
 	qepoch uint64              // invalidates cache fills racing metadata changes
 
+	warmMu  sync.Mutex
+	warming map[string]*routeWarmCall // deduplicates cold remote route warm-ups per address
+
 	filterMu    sync.Mutex              // guards filterCache
 	filterCache map[string]*filterEntry // compiled subscription filters, keyed by subscription
 
@@ -154,6 +157,7 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		lifecycleWake:    make(chan struct{}, 1),
 		qcache:           map[string]queueRow{},
 		tcache:           map[string][]target{},
+		warming:          map[string]*routeWarmCall{},
 		filterCache:      map[string]*filterEntry{},
 		maxMsgBytes:      maxMsg,
 		maxSubscriptions: maxSubscriptions,
@@ -321,12 +325,12 @@ func (e *Engine) CreateQueue(ctx context.Context, name string, cfg QueueConfig) 
 		return e.createQueueTx(ctx, tx, name, cfg, true, false, 0, now)
 	}); err != nil {
 		if errors.Is(err, ErrOutcomeUnknown) {
-			e.invalidateTopology(name)
+			e.invalidateQueue(name)
 			e.fenceUncertainObservation()
 		}
 		return err
 	}
-	e.invalidateTopology(name)
+	e.invalidateQueue(name)
 	return nil
 }
 
@@ -609,12 +613,12 @@ func (e *Engine) SubscribeWithOptions(ctx context.Context, topic, name string, f
 		return err
 	}); err != nil {
 		if errors.Is(err, ErrOutcomeUnknown) {
-			e.invalidateTopology(name)
+			e.invalidateTopicSubscription(topic, name)
 			e.fenceUncertainObservation()
 		}
 		return err
 	}
-	e.invalidateTopology(name)
+	e.invalidateTopicSubscription(topic, name)
 	// A re-subscribe may have changed the filter — drop any cached program so the
 	// next publish recompiles from the freshly stored expression.
 	e.invalidateFilter(name)
@@ -1052,6 +1056,29 @@ func (e *Engine) send(ctx context.Context, name string, ms []OutMessage, atMs in
 	return seqs, err
 }
 
+func (e *Engine) invalidateQueue(name string) {
+	e.qmu.Lock()
+	if name != "" {
+		delete(e.qcache, name)
+		delete(e.tcache, name)
+	}
+	e.qepoch++
+	e.qmu.Unlock()
+}
+
+func (e *Engine) invalidateTopicSubscription(topic, sub string) {
+	e.qmu.Lock()
+	if sub != "" {
+		delete(e.qcache, sub)
+		delete(e.tcache, sub)
+	}
+	if topic != "" {
+		delete(e.tcache, topic)
+	}
+	e.qepoch++
+	e.qmu.Unlock()
+}
+
 func (e *Engine) invalidateTopology(name string) {
 	e.qmu.Lock()
 	if name != "" {
@@ -1092,11 +1119,11 @@ func (e *Engine) sendTracked(ctx context.Context, name string, ms []OutMessage, 
 		}
 	}
 	if e.db.isRemoteHTTP() && len(ms) == 1 {
-		if seq, handled, err := e.trySendOneFastRemote(ctx, name, ms[0], atMs, forced); handled {
+		if seq, conflict, handled, err := e.trySendOneFastRemote(ctx, name, ms[0], atMs, forced); handled {
 			if err != nil {
 				return nil, nil, err
 			}
-			return []int64{seq}, []bool{false}, nil
+			return []int64{seq}, []bool{conflict}, nil
 		}
 	}
 	seqs := make([]int64, len(ms))

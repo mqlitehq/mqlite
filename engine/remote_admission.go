@@ -29,6 +29,7 @@ type remoteWriter struct {
 	renew       list.List
 	background  list.List
 	renewGroups int // bounded short-lived owners of pending coalesced renewals
+	sendGroups  int // bounded short-lived owners of pending pipelined fast sends
 }
 
 const (
@@ -43,6 +44,7 @@ type remoteWriteWaiter struct {
 	element *list.Element
 	granted bool
 	renewal *renewalGroup // nil for ordinary caller-owned attempts
+	send    *sendGroup    // nil for non-pipelined writes
 }
 
 type leaseWritePriorityKey struct{}
@@ -227,6 +229,9 @@ func (w *remoteWriter) releaseLocked() {
 	if p.renewal != nil {
 		p.renewal.sealed = true // membership cannot grow after this grant
 	}
+	if p.send != nil {
+		p.send.sealed = true // membership cannot grow after this grant
+	}
 	w.held = true
 	close(p.ready)
 }
@@ -305,12 +310,67 @@ func remoteReturningOnConn(ctx context.Context, conn *sql.Conn, query string, bu
 	return true, true, err
 }
 
+// preAcquiredRemoteWrite holds an already-claimed remoteWriter permit and
+// db.inFlight registration acquired atomically when an idle writer enters the
+// fast send path, eliminating the TOCTOU window where simultaneous burst
+// callers could all observe an idle writer and bypass sendGroup coalescing.
+type preAcquiredRemoteWrite struct {
+	releaseOnce sync.Once
+	doneOnce    sync.Once
+	releaseFn   func()
+	inFlight    *sync.WaitGroup
+}
+
+func (p *preAcquiredRemoteWrite) releasePermit() {
+	if p == nil {
+		return
+	}
+	p.releaseOnce.Do(func() {
+		if p.releaseFn != nil {
+			p.releaseFn()
+		}
+	})
+}
+
+func (p *preAcquiredRemoteWrite) finish() {
+	if p == nil {
+		return
+	}
+	p.releasePermit()
+	p.doneOnce.Do(func() {
+		if p.inFlight != nil {
+			p.inFlight.Done()
+		}
+	})
+}
+
 func (d *db) remoteReturningWrite(ctx context.Context, query string, buildArgs func() []any, scan func(*sql.Rows) error) error {
 	if !d.enter() {
 		return ErrClosed
 	}
 	defer d.inFlight.Done()
 	return d.retryRemoteReturning(ctx, func() (bool, bool, error) {
+		return d.remoteReturningAttempt(ctx, query, buildArgs, scan)
+	})
+}
+
+func (d *db) remoteReturningWriteWithPermit(ctx context.Context, permit *preAcquiredRemoteWrite, query string, buildArgs func() []any, scan func(*sql.Rows) error) error {
+	if permit == nil {
+		return d.remoteReturningWrite(ctx, query, buildArgs, scan)
+	}
+	defer permit.finish()
+	firstAttempt := true
+	return d.retryRemoteReturning(ctx, func() (bool, bool, error) {
+		if firstAttempt {
+			firstAttempt = false
+			defer permit.releasePermit()
+			conn, err := d.sql.Conn(ctx)
+			if err != nil {
+				return false, false, err
+			}
+			defer conn.Close()
+			return remoteReturningOnConn(ctx, conn, query, buildArgs, scan)
+		}
 		return d.remoteReturningAttempt(ctx, query, buildArgs, scan)
 	})
 }

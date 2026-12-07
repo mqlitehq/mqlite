@@ -1095,3 +1095,13 @@ func (d *db) queryFreshWrite(ctx context.Context, q string, args func() []any, s
 	d.finishStorage(a, err)
 	return err
 }
+
+func (d *db) queryFreshWriteWithPermit(ctx context.Context, permit *preAcquiredRemoteWrite, q string, args func() []any, scan func(*sql.Rows) error) error {
+	if permit == nil || !d.remote {
+		return d.queryFreshWrite(ctx, q, args, scan)
+	}
+	ctx, a := startStorage(ctx, "write")
+	err := d.remoteReturningWriteWithPermit(ctx, permit, q, args, scan)
+	d.finishStorage(a, err)
+	return err
+}

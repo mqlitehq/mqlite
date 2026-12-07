@@ -122,6 +122,14 @@ type singleLeaseConn struct {
 
 func (*singleLeaseConn) IsValid() bool { return false }
 
+func (c *singleLeaseConn) ExecuteIndependentPipeline(ctx context.Context, stmts []libsqlcompat.PipelineStmt) ([]libsqlcompat.PipelineStepResult, error) {
+	exec, ok := c.httpHranaConn.(libsqlcompat.PipelineExecutor)
+	if !ok {
+		return nil, fmt.Errorf("libsql HTTP connection does not support independent pipeline execution")
+	}
+	return exec.ExecuteIndependentPipeline(ctx, stmts)
+}
+
 // The pinned HTTP driver uses context.Background in driver.Tx.Commit and
 // Rollback, even when BeginTx received a deadline. Keep transaction control on
 // that same logical connection, but use the caller's context for COMMIT. This
@@ -176,12 +184,13 @@ func (t *singleLeaseTx) Rollback() error {
 }
 
 var (
-	_ driver.Connector          = libsqlDSNConnector{}
-	_ driver.Connector          = singleLeaseConnector{}
-	_ driver.Validator          = (*singleLeaseConn)(nil)
-	_ driver.ConnPrepareContext = (*singleLeaseConn)(nil)
-	_ driver.ConnBeginTx        = (*singleLeaseConn)(nil)
-	_ driver.ExecerContext      = (*singleLeaseConn)(nil)
-	_ driver.QueryerContext     = (*singleLeaseConn)(nil)
-	_ driver.Tx                 = (*singleLeaseTx)(nil)
+	_ driver.Connector              = libsqlDSNConnector{}
+	_ driver.Connector              = singleLeaseConnector{}
+	_ driver.Validator              = (*singleLeaseConn)(nil)
+	_ driver.ConnPrepareContext     = (*singleLeaseConn)(nil)
+	_ driver.ConnBeginTx            = (*singleLeaseConn)(nil)
+	_ driver.ExecerContext          = (*singleLeaseConn)(nil)
+	_ driver.QueryerContext         = (*singleLeaseConn)(nil)
+	_ libsqlcompat.PipelineExecutor = (*singleLeaseConn)(nil)
+	_ driver.Tx                     = (*singleLeaseTx)(nil)
 )

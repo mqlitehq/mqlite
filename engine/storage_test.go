@@ -5281,7 +5281,13 @@ func testHTTPHranaCommittedInvalidAcknowledgement(t *testing.T, acknowledgement 
 	}
 	before := f.snapshot()
 	armed.Store(true)
-	_, err := e.Send(ctx, "commit-ack", OutMessage{Body: []byte("once")})
+	// Use Engine.Tx so this test continues exercising an explicit interactive
+	// COMMIT acknowledgement even though single-message Send now takes the 1-RTT
+	// auto-commit fast path. Fast-send acknowledgement tampering is tested beside it.
+	err := e.Tx(ctx, func(tx *EngineTx) error {
+		_, err := tx.SendOne("commit-ack", OutMessage{Body: []byte("once")})
+		return err
+	})
 	var rows int
 	if readErr := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, "commit-ack").Scan(&rows); readErr != nil {
 		t.Fatal(readErr)
@@ -5292,6 +5298,64 @@ func testHTTPHranaCommittedInvalidAcknowledgement(t *testing.T, acknowledgement 
 	}
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("committed malformed acknowledgement = %v; want ErrOutcomeUnknown", err)
+	}
+}
+
+func TestHTTPHranaFastSendMalformedAcknowledgementIsUnknown(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	var armed atomic.Bool
+	var changed atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			http.Error(w, "fixture request read failed", http.StatusBadRequest)
+			return
+		}
+		var pipeline struct {
+			Requests []sqliteHranaRequest `json:"requests"`
+		}
+		if err := json.Unmarshal(body, &pipeline); err != nil {
+			http.Error(w, "fixture request decode failed", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		recorded := httptest.NewRecorder()
+		f.serveHTTP(recorded, r)
+		fastInsert := len(pipeline.Requests) == 1 && pipeline.Requests[0].Type == "execute" &&
+			strings.Contains(strings.ToUpper(pipeline.Requests[0].Stmt.SQL), "INSERT INTO MESSAGES")
+		if fastInsert && armed.CompareAndSwap(true, false) {
+			changed.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{`)
+			return
+		}
+		for key, values := range recorded.Header() {
+			w.Header()[key] = values
+		}
+		w.WriteHeader(recorded.Code)
+		_, _ = w.Write(recorded.Body.Bytes())
+	}))
+	defer proxy.Close()
+	f.dsn = "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0"
+	e := f.openEngine(t, true)
+	ctx := context.Background()
+	if err := e.CreateQueue(ctx, "fast-ack", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	before := f.snapshot()
+	armed.Store(true)
+	_, err := e.SendOne(ctx, "fast-ack", OutMessage{Body: []byte("once")})
+	var rows int
+	if readErr := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, "fast-ack").Scan(&rows); readErr != nil {
+		t.Fatal(readErr)
+	}
+	after := f.snapshot()
+	if changed.Load() != 1 || rows != 1 || after.MessageInserts-before.MessageInserts != 1 || after.Commits-before.Commits != 0 {
+		t.Fatalf("fast send acknowledgement control: changed=%d rows=%d inserts=%d commits=%d", changed.Load(), rows, after.MessageInserts-before.MessageInserts, after.Commits-before.Commits)
+	}
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("fast send malformed acknowledgement = %v; want ErrOutcomeUnknown", err)
 	}
 }
 
@@ -5393,7 +5457,12 @@ func TestHTTPHranaCommittedBodyReadFailureIsUnknown(t *testing.T) {
 	}
 	before := f.snapshot()
 	changed, cleanupClosed := failHTTPHranaAcknowledgementRead(t, "COMMIT", errors.New("fixture acknowledgement reader failed"))
-	_, err := e.Send(ctx, "commit-read-ack", OutMessage{Body: []byte("once")})
+	// Use Engine.Tx so this test continues exercising an explicit interactive
+	// COMMIT body-read failure now that single-message Send takes the 1-RTT path.
+	err := e.Tx(ctx, func(tx *EngineTx) error {
+		_, err := tx.SendOne("commit-read-ack", OutMessage{Body: []byte("once")})
+		return err
+	})
 	// The lost COMMIT baton is cleaned asynchronously. Before restoring the
 	// process HTTP client, observe that worker's delegated response close.
 	select {
@@ -6631,6 +6700,11 @@ func TestRemoteWriterBoundedQueueRejectsOverflow(t *testing.T) {
 	if err := e.CreateQueue(ctx, "q", QueueConfig{}); err != nil {
 		t.Fatal(err)
 	}
+	// Warm qcache so overflow rejection tests remoteWriter admission directly
+	// without issuing a cold route-lookup read first.
+	if _, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1}); err != nil {
+		t.Fatal(err)
+	}
 	e.db.writer.mu.Lock()
 	e.db.writer.maxWaiters = 2
 	e.db.writer.mu.Unlock()
@@ -6651,18 +6725,22 @@ func TestRemoteWriterBoundedQueueRejectsOverflow(t *testing.T) {
 	}()
 	<-holding
 
-	// Queue exactly 2 waiters to fill the bounded admission queue.
+	// Queue exactly 2 non-coalesced transaction waiters to fill the bounded admission queue.
 	w1Ctx, cancelW1 := context.WithCancel(ctx)
 	defer cancelW1()
 	w1Done := make(chan error, 1)
 	w2Done := make(chan error, 1)
 	go func() {
-		_, err := e.SendOne(w1Ctx, "q", OutMessage{Body: []byte("w1"), MessageID: "w1"})
-		w1Done <- err
+		w1Done <- e.Tx(w1Ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q", OutMessage{Body: []byte("w1"), MessageID: "w1"})
+			return err
+		})
 	}()
 	go func() {
-		_, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("w2"), MessageID: "w2"})
-		w2Done <- err
+		w2Done <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q", OutMessage{Body: []byte("w2"), MessageID: "w2"})
+			return err
+		})
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -7817,5 +7895,1592 @@ func TestRemoteCompleteFastPathAndIdempotentReplay(t *testing.T) {
 	}
 	if receiptCount != 0 {
 		t.Fatalf("wrong token wrote %d spurious receipt rows, want 0", receiptCount)
+	}
+}
+
+func TestRemoteWriteGroupPipelineBatchesConcurrentSends(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, false) // background maintenance enabled
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	topics := []string{"cmd-a", "cmd-b", "cmd-c"}
+	regions := []string{"us", "eu", "ap"}
+	for _, topic := range topics {
+		for _, r := range regions {
+			if err := e.Subscribe(ctx, topic, topic+"."+r, &Filter{Expr: fmt.Sprintf("subject == '%s'", r)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Warm route cache with 1 message and drain it.
+		if _, err := e.SendOne(ctx, topic, OutMessage{Subject: "us", Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if ms, err := e.Receive(ctx, topic+".us", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil || len(ms) != 1 {
+			t.Fatalf("drain warm %s.us: len=%d err=%v", topic, len(ms), err)
+		}
+	}
+	if err := e.CreateQueue(ctx, "direct-q", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "direct-q", OutMessage{Body: []byte("warm")}); err != nil {
+		t.Fatal(err)
+	}
+	if ms, err := e.Receive(ctx, "direct-q", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil || len(ms) != 1 {
+		t.Fatalf("drain warm direct-q: len=%d err=%v", len(ms), err)
+	}
+
+	// Simulate realistic 200ms WAN RTT to Turso.
+	f.delay.Store(int64(200 * time.Millisecond))
+	before := f.snapshot()
+	start := time.Now()
+
+	const directN = 9
+	const totalN = 9 + directN
+	var wg sync.WaitGroup
+	errs := make(chan error, totalN)
+	seqs := make(chan int64, totalN)
+	wantIDs := make(map[string]bool, totalN)
+
+	// Launch 9 concurrent topic sends + 9 concurrent direct queue sends at once.
+	for _, topic := range topics {
+		for _, region := range regions {
+			topic, region := topic, region
+			id := fmt.Sprintf("topic-%s-%s", topic, region)
+			wantIDs[id] = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				seq, err := e.SendOne(ctx, topic, OutMessage{
+					MessageID: id,
+					Subject:   region,
+					Body:      []byte("payload-" + id),
+				})
+				if err != nil {
+					errs <- fmt.Errorf("%s: %w", id, err)
+					return
+				}
+				seqs <- seq
+			}()
+		}
+	}
+	for i := 0; i < directN; i++ {
+		id := fmt.Sprintf("direct-%d", i)
+		wantIDs[id] = true
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seq, err := e.SendOne(ctx, "direct-q", OutMessage{
+				MessageID: id,
+				Body:      []byte("payload-" + id),
+			})
+			if err != nil {
+				errs <- fmt.Errorf("%s: %w", id, err)
+				return
+			}
+			seqs <- seq
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	afterSend := f.snapshot()
+	close(errs)
+	close(seqs)
+
+	for err := range errs {
+		t.Fatalf("pipelined SendOne failed: %v", err)
+	}
+	seenSeqs := make(map[int64]bool, totalN)
+	for seq := range seqs {
+		if seq <= 0 || seenSeqs[seq] {
+			t.Fatalf("invalid or duplicate seq=%d", seq)
+		}
+		seenSeqs[seq] = true
+	}
+	if len(seenSeqs) != totalN {
+		t.Fatalf("got %d seqs, want %d", len(seenSeqs), totalN)
+	}
+	// Caller 1 takes 1 RTT immediately; the remaining 17 coalesce into 1 pipeline
+	// POST (at most 2 pipeline groups if scheduling splits them). Even allowing
+	// concurrent background read probes, write statements must stay batched and
+	// wall time must be orders of magnitude below 18*200ms = 3.6s.
+	if afterSend.Busy != before.Busy || afterSend.Rollbacks != before.Rollbacks {
+		t.Fatalf("pipelined burst hit busy=%d rollbacks=%d", afterSend.Busy-before.Busy, afterSend.Rollbacks-before.Rollbacks)
+	}
+	if afterSend.Begins != before.Begins {
+		t.Fatalf("warm pipelined burst opened %d interactive transactions, want 0", afterSend.Begins-before.Begins)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("18 concurrent sends at 200ms RTT took %v, want <= 1.5s (expected ~2 RTTs / ~400ms)", elapsed)
+	}
+	t.Logf("18 concurrent sends @200ms RTT completed in %v (HTTP reqs=%d, inserts=%d, begins=%d, busy=%d)",
+		elapsed, afterSend.Requests-before.Requests, afterSend.MessageInserts-before.MessageInserts,
+		afterSend.Begins-before.Begins, afterSend.Busy-before.Busy)
+
+	// Drain and verify every single message identity without artificial delay.
+	f.delay.Store(0)
+	gotIDs := make(map[string]int, totalN)
+	for _, topic := range topics {
+		for _, region := range regions {
+			sub := topic + "." + region
+			ms, err := e.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4})
+			if err != nil || len(ms) != 1 {
+				t.Fatalf("receive %s: len=%d err=%v", sub, len(ms), err)
+			}
+			gotIDs[ms[0].MessageID]++
+			if err := e.Complete(ctx, sub, ms[0].SeqNumber, ms[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ms, err := e.Receive(ctx, "direct-q", ReceiveOptions{MaxMessages: directN + 2})
+	if err != nil || len(ms) != directN {
+		t.Fatalf("receive direct-q: len=%d err=%v", len(ms), err)
+	}
+	for _, m := range ms {
+		gotIDs[m.MessageID]++
+		if err := e.Complete(ctx, "direct-q", m.SeqNumber, m.LockToken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(gotIDs) != len(wantIDs) {
+		t.Fatalf("received %d unique ids, want %d", len(gotIDs), len(wantIDs))
+	}
+	for id := range wantIDs {
+		if gotIDs[id] != 1 {
+			t.Fatalf("message %q count=%d, want 1", id, gotIDs[id])
+		}
+	}
+}
+
+func TestRemoteWriteGroupPipelinePartialFallbackAndErrorIsolation(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, q := range []string{"q-hold", "q-live", "q-deleted"} {
+		if err := e.CreateQueue(ctx, q, QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Subscribe(ctx, "cmd", "cmd.us", &Filter{Expr: "subject == 'us'"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "cmd", OutMessage{Subject: "us", Body: []byte("warm")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Receive(ctx, "cmd.us", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Externally retire q-deleted while it remains cached as active in e.qcache/tcache,
+	// before starting the holder tx (which holds SQLite's write lock on f.db).
+	if _, err := f.db.ExecContext(ctx, `UPDATE queues SET lifecycle_state='deleting' WHERE name='q-deleted'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold remoteWriter with an open transaction so 3 callers coalesce into one sendGroup.
+	inserted, unblock := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
+	defer release()
+	f.mu.Lock()
+	f.insertHook = func() { once.Do(func() { close(inserted); <-unblock }) }
+	f.mu.Unlock()
+
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold")})
+			return err
+		})
+	}()
+	<-inserted
+
+	type sendRes struct {
+		seq int64
+		err error
+	}
+	resA, resB, resC := make(chan sendRes, 1), make(chan sendRes, 1), make(chan sendRes, 1)
+	go func() {
+		seq, err := e.SendOne(ctx, "q-live", OutMessage{Body: []byte("peer-a")})
+		resA <- sendRes{seq, err}
+	}()
+	go func() {
+		seq, err := e.SendOne(ctx, "q-deleted", OutMessage{Body: []byte("peer-b-gone")})
+		resB <- sendRes{seq, err}
+	}()
+	go func() {
+		seq, err := e.SendOne(ctx, "cmd", OutMessage{Subject: "us", Body: []byte("peer-c")})
+		resC <- sendRes{seq, err}
+	}()
+
+	// Wait until all 3 callers joined the pending sendGroup.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/3 callers joined sendGroup", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	release()
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+
+	a, b, c := <-resA, <-resB, <-resC
+	if a.err != nil || a.seq <= 0 {
+		t.Fatalf("peer A failed: %+v", a)
+	}
+	if !errors.Is(b.err, ErrQueueNotFound) {
+		t.Fatalf("peer B err=%v, want ErrQueueNotFound", b.err)
+	}
+	if c.err != nil || c.seq <= 0 {
+		t.Fatalf("peer C failed: %+v", c)
+	}
+
+	// Verify single-statement SQLITE_BUSY inside a pipeline retries ONLY the
+	// rejected statement without duplicating sibling commits.
+	inserted2, unblock2 := make(chan struct{}), make(chan struct{})
+	var once2, releaseOnce2 sync.Once
+	release2 := func() { releaseOnce2.Do(func() { close(unblock2) }) }
+	defer release2()
+	f.mu.Lock()
+	f.insertHook = func() { once2.Do(func() { close(inserted2); <-unblock2 }) }
+	f.mu.Unlock()
+
+	holder2 := make(chan error, 1)
+	go func() {
+		holder2 <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-2")})
+			return err
+		})
+	}()
+	<-inserted2
+
+	r1, r2 := make(chan sendRes, 1), make(chan sendRes, 1)
+	go func() {
+		seq, err := e.SendOne(ctx, "q-live", OutMessage{MessageID: "busy-peer-1", Body: []byte("b1")})
+		r1 <- sendRes{seq, err}
+	}()
+	go func() {
+		seq, err := e.SendOne(ctx, "q-live", OutMessage{MessageID: "busy-peer-2", Body: []byte("b2")})
+		r2 <- sendRes{seq, err}
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined busy test sendGroup", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	// Fail ONLY the first INSERT in the coalesced pipeline with SQLITE_BUSY.
+	f.failInsert.Store(true)
+	release2()
+	if err := <-holder2; err != nil {
+		t.Fatal(err)
+	}
+	got1, got2 := <-r1, <-r2
+	if got1.err != nil || got1.seq <= 0 || got2.err != nil || got2.seq <= 0 {
+		t.Fatalf("busy retry peers failed: got1=%+v got2=%+v", got1, got2)
+	}
+	ms, err := e.Receive(ctx, "q-live", ReceiveOptions{MaxMessages: 10})
+	if err != nil || len(ms) != 3 { // peer-a + busy-peer-1 + busy-peer-2
+		t.Fatalf("q-live count=%d (err=%v), want exactly 3 (no duplicate commit)", len(ms), err)
+	}
+}
+
+func TestRemoteWriteGroupPipelineCancellationAndCloseSafety(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, q := range []string{"q-hold", "q-cancel"} {
+		if err := e.CreateQueue(ctx, q, QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Pre-dispatch cancel: canceled caller is pruned and NEVER inserted.
+	inserted, unblock := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(unblock) }) }
+	defer release()
+	f.mu.Lock()
+	f.insertHook = func() { once.Do(func() { close(inserted); <-unblock }) }
+	f.mu.Unlock()
+
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold")})
+			return err
+		})
+	}()
+	<-inserted
+
+	c1Ctx, cancelC1 := context.WithCancel(ctx)
+	errC1, errC2 := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(c1Ctx, "q-cancel", OutMessage{Body: []byte("canceled-pre-dispatch")})
+		errC1 <- err
+	}()
+	go func() {
+		_, err := e.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("live-peer")})
+		errC2 <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined cancel group", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelC1()
+	if err := <-errC1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-dispatch cancel err=%v, want context.Canceled", err)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	release()
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errC2; err != nil {
+		t.Fatalf("live peer err=%v", err)
+	}
+	ms, err := e.Receive(ctx, "q-cancel", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete})
+	if err != nil || len(ms) != 1 || string(ms[0].Body) != "live-peer" {
+		t.Fatalf("q-cancel after pre-dispatch cancel: len=%d err=%v (want only live-peer)", len(ms), err)
+	}
+
+	// 1b. All-caller pre-dispatch cancel: zero SQL inserts sent for the abandoned group.
+	insAll, unbAll := make(chan struct{}), make(chan struct{})
+	var onceAll, relAllOnce sync.Once
+	relAll := func() { relAllOnce.Do(func() { close(unbAll) }) }
+	defer relAll()
+	f.mu.Lock()
+	f.insertHook = func() { onceAll.Do(func() { close(insAll); <-unbAll }) }
+	f.mu.Unlock()
+
+	hAll := make(chan error, 1)
+	go func() {
+		hAll <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-all")})
+			return err
+		})
+	}()
+	<-insAll
+
+	allCtx1, cancelAll1 := context.WithCancel(ctx)
+	allCtx2, cancelAll2 := context.WithCancel(ctx)
+	eAll1, eAll2 := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(allCtx1, "q-cancel", OutMessage{Body: []byte("drop-1")})
+		eAll1 <- err
+	}()
+	go func() {
+		_, err := e.SendOne(allCtx2, "q-cancel", OutMessage{Body: []byte("drop-2")})
+		eAll2 <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined all-cancel group", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	beforeAllCancel := f.snapshot()
+	cancelAll1()
+	cancelAll2()
+	if err := <-eAll1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("all-cancel caller 1 err=%v, want context.Canceled", err)
+	}
+	if err := <-eAll2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("all-cancel caller 2 err=%v, want context.Canceled", err)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	relAll()
+	if err := <-hAll; err != nil {
+		t.Fatal(err)
+	}
+	afterAllCancel := f.snapshot()
+	if afterAllCancel.MessageInserts != beforeAllCancel.MessageInserts {
+		t.Fatalf("all-canceled sendGroup still issued %d inserts, want 0",
+			afterAllCancel.MessageInserts-beforeAllCancel.MessageInserts)
+	}
+
+	// 2. Post-dispatch cancel: caller receives ErrOutcomeUnknown while live peer succeeds.
+	inserted2, unblock2 := make(chan struct{}), make(chan struct{})
+	var once2, releaseOnce2 sync.Once
+	release2 := func() { releaseOnce2.Do(func() { close(unblock2) }) }
+	defer release2()
+	f.mu.Lock()
+	f.insertHook = func() { once2.Do(func() { close(inserted2); <-unblock2 }) }
+	f.mu.Unlock()
+
+	holder2 := make(chan error, 1)
+	go func() {
+		holder2 <- e.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-2")})
+			return err
+		})
+	}()
+	<-inserted2
+
+	cPostCtx, cancelPost := context.WithCancel(ctx)
+	errPost, errPeer := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(cPostCtx, "q-cancel", OutMessage{Body: []byte("post-dispatch-cancel")})
+		errPost <- err
+	}()
+	go func() {
+		_, err := e.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("post-dispatch-live")})
+		errPeer <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := 0
+		if tail := e.db.writer.normal.Back(); tail != nil {
+			if sg := tail.Value.(*remoteWriteWaiter).send; sg != nil {
+				n = len(sg.members)
+			}
+		}
+		e.db.writer.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/2 callers joined post-dispatch cancel group", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Hook the pipeline's first insert so we know HTTP is in flight, then cancel cPostCtx.
+	pipeInFlight, unblockPipe := make(chan struct{}), make(chan struct{})
+	var oncePipe, releasePipeOnce sync.Once
+	releasePipe := func() { releasePipeOnce.Do(func() { close(unblockPipe) }) }
+	defer releasePipe()
+	f.mu.Lock()
+	f.insertHook = func() { oncePipe.Do(func() { close(pipeInFlight); <-unblockPipe }) }
+	f.mu.Unlock()
+	release2()
+	if err := <-holder2; err != nil {
+		t.Fatal(err)
+	}
+	<-pipeInFlight
+	cancelPost()
+	if err := <-errPost; !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("post-dispatch cancel err=%v, want ErrOutcomeUnknown", err)
+	}
+	releasePipe()
+	if err := <-errPeer; err != nil {
+		t.Fatalf("live peer after sibling post-dispatch cancel err=%v", err)
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+
+	// 3. Close while a sendGroup is waiting returns ErrClosed cleanly without hanging.
+	e2, err := Open(ctx, Options{DB: f.dsn, DisableBackground: true, PreserveUnexpiredLeases: true,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e2.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("warm-e2")}); err != nil {
+		t.Fatal(err)
+	}
+	ins3, unb3 := make(chan struct{}), make(chan struct{})
+	var once3, rel3Once sync.Once
+	rel3 := func() { rel3Once.Do(func() { close(unb3) }) }
+	defer rel3()
+	f.mu.Lock()
+	f.insertHook = func() { once3.Do(func() { close(ins3); <-unb3 }) }
+	f.mu.Unlock()
+
+	h3 := make(chan error, 1)
+	go func() {
+		h3 <- e2.Tx(ctx, func(tx *EngineTx) error {
+			_, err := tx.SendOne("q-hold", OutMessage{Body: []byte("hold-3")})
+			return err
+		})
+	}()
+	<-ins3
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := e2.SendOne(ctx, "q-cancel", OutMessage{Body: []byte("close-waiter")})
+		waiterErr <- err
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e2.db.writer.mu.Lock()
+		hasSG := e2.db.writer.sendGroups > 0
+		e2.db.writer.mu.Unlock()
+		if hasSG {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter did not create sendGroup")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- e2.Close() }()
+	select {
+	case err := <-waiterErr:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("sendGroup waiter on Close err=%v, want ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sendGroup waiter hung on Close")
+	}
+	f.mu.Lock()
+	f.insertHook = nil
+	f.mu.Unlock()
+	rel3()
+	<-h3
+	if err := <-closeDone; err != nil {
+		t.Fatalf("e2.Close() failed: %v", err)
+	}
+}
+
+// TestRemoteSendConcurrencySublinearScaling enforces the non-linear concurrency
+// scaling requirement across all common remote SendOne workloads: within the
+// bounded pipeline window (C=16 at realistic WAN RTT with background maintenance
+// enabled), total wall time and write round trips must remain sub-linear rather
+// than scaling as O(N * RTT). Any path that silently falls back to serialized
+// interactive transactions will violate both the wall-time and HTTP-request gates.
+func TestRemoteSendConcurrencySublinearScaling(t *testing.T) {
+	const (
+		rtt        = 80 * time.Millisecond
+		conc       = 16
+		maxSublin  = 900 * time.Millisecond // linear 1-RTT floor is 16*80ms = 1,280ms; old 4-RTT was 5,120ms
+		maxWriteRq = 8                      // 1 lead + 1-2 coalesced pipelines (+ up to 4 bg read probes) << 16
+	)
+
+	runBurst := func(t *testing.T, f *sqliteHranaFixture, maxReqs int, wantZeroBegins bool, fn func(i int) error) (time.Duration, sqliteHranaStats, sqliteHranaStats) {
+		t.Helper()
+		f.delay.Store(int64(rtt))
+		defer f.delay.Store(0)
+		before := f.snapshot()
+		start := time.Now()
+		var wg sync.WaitGroup
+		errs := make(chan error, conc)
+		for i := 0; i < conc; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := fn(i); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		after := f.snapshot()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("burst member failed: %v", err)
+		}
+		if after.Busy != before.Busy || after.Rollbacks != before.Rollbacks {
+			t.Fatalf("burst hit busy=%d rollbacks=%d", after.Busy-before.Busy, after.Rollbacks-before.Rollbacks)
+		}
+		if wantZeroBegins && after.Begins != before.Begins {
+			t.Fatalf("burst opened %d interactive BEGINs, want 0 (escaped fast path)", after.Begins-before.Begins)
+		}
+		if maxReqs > 0 && after.Requests-before.Requests > maxReqs {
+			t.Fatalf("burst issued %d HTTP requests for C=%d, want <= %d (linear scaling regression)",
+				after.Requests-before.Requests, conc, maxReqs)
+		}
+		if elapsed > maxSublin {
+			t.Fatalf("burst C=%d @ %v RTT took %v, want <= %v (linear floor=%v)",
+				conc, rtt, elapsed, maxSublin, time.Duration(conc)*rtt)
+		}
+		t.Logf("sublinear C=%d @ %v RTT: wall=%v http_reqs=%d inserts=%d begins=%d batches=%d busy=%d",
+			conc, rtt, elapsed.Round(time.Millisecond),
+			after.Requests-before.Requests, after.MessageInserts-before.MessageInserts,
+			after.Begins-before.Begins, after.Batches-before.Batches, after.Busy-before.Busy)
+		return elapsed, before, after
+	}
+
+	t.Run("direct_group_fifo_with_props_and_ttl", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		if err := e.CreateQueue(ctx, "orders", QueueConfig{Ordering: OrderGroupFIFO, DefaultTTLMs: 60_000}); err != nil {
+			t.Fatal(err)
+		}
+		// Warm route once and drain.
+		if _, err := e.SendOne(ctx, "orders", OutMessage{GroupID: "w", Body: []byte("warm")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, "orders", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+
+		runBurst(t, f, maxWriteRq, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "orders", OutMessage{
+				MessageID:  fmt.Sprintf("ord-%d", i),
+				GroupID:    fmt.Sprintf("g-%d", i%4),
+				Subject:    "order.created",
+				Properties: map[string]string{"region": "eu", "slot": strconv.Itoa(i)},
+				TTLMs:      30_000,
+				Body:       []byte(fmt.Sprintf("payload-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq <= 0 {
+				return fmt.Errorf("seq=%d", seq)
+			}
+			return nil
+		})
+		st, err := e.Stats(ctx, "orders")
+		if err != nil || st.Active != conc {
+			t.Fatalf("orders stats=%+v err=%v, want active=%d", st, err, conc)
+		}
+	})
+
+	t.Run("topic_multi_sub_broadcast_with_filters_body_json_and_ttl", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		// 4 subscriptions: 3 match every burst message (all + eu + high-value JSON),
+		// 1 does not match (ap). Also give sub_high a custom DefaultTTLMs + GroupFIFO.
+		if err := e.Subscribe(ctx, "events", "events.all", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "events", "events.eu", &Filter{Expr: `subject == "eu"`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "events", "events.high", &Filter{Expr: `body_json.amount >= 100 && properties["tier"] == "pro"`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.CreateQueue(ctx, "events.high", QueueConfig{Kind: "subscription", Ordering: OrderGroupFIFO, DefaultTTLMs: 15_000}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "events", "events.ap", &Filter{Expr: `subject == "ap"`}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Warm once and drain.
+		if _, err := e.SendOne(ctx, "events", OutMessage{
+			Subject:     "eu",
+			GroupID:     "g0",
+			ContentType: "application/json",
+			Properties:  map[string]string{"tier": "pro"},
+			Body:        []byte(`{"amount":200}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, sub := range []string{"events.all", "events.eu", "events.high"} {
+			if ms, err := e.Receive(ctx, sub, ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil || len(ms) != 1 {
+				t.Fatalf("drain warm %s: len=%d err=%v", sub, len(ms), err)
+			}
+		}
+
+		runBurst(t, f, maxWriteRq, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "events", OutMessage{
+				MessageID:   fmt.Sprintf("ev-%d", i),
+				Subject:     "eu",
+				GroupID:     fmt.Sprintf("grp-%d", i%4),
+				ContentType: "application/json",
+				Properties:  map[string]string{"tier": "pro"},
+				Body:        []byte(fmt.Sprintf(`{"amount":%d}`, 100+i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq <= 0 {
+				return fmt.Errorf("seq=%d", seq)
+			}
+			return nil
+		})
+		for _, sub := range []string{"events.all", "events.eu", "events.high"} {
+			st, err := e.Stats(ctx, sub)
+			if err != nil || st.Active != conc {
+				t.Fatalf("%s active=%d err=%v, want %d", sub, st.Active, err, conc)
+			}
+		}
+		if st, err := e.Stats(ctx, "events.ap"); err != nil || st.Total != 0 {
+			t.Fatalf("events.ap stats=%+v err=%v, want 0", st, err)
+		}
+	})
+
+	t.Run("topic_zero_match_stays_off_writer_and_parallel", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		if err := e.Subscribe(ctx, "alerts", "alerts.crit", &Filter{Expr: `subject == "critical"`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "alerts", "alerts.warn", &Filter{Expr: `subject == "warning"`}); err != nil {
+			t.Fatal(err)
+		}
+		// Warm cache with a 0-match publish.
+		if seq, err := e.SendOne(ctx, "alerts", OutMessage{Subject: "debug", Body: []byte("warm")}); err != nil || seq != 0 {
+			t.Fatalf("warm zero-match: seq=%d err=%v", seq, err)
+		}
+
+		_, before, after := runBurst(t, f, 0, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "alerts", OutMessage{
+				Subject: "info",
+				Body:    []byte(fmt.Sprintf("noop-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq != 0 {
+				return fmt.Errorf("zero-match returned seq=%d, want 0", seq)
+			}
+			return nil
+		})
+		if after.MessageInserts != before.MessageInserts || after.Batches != before.Batches {
+			t.Fatalf("zero-match burst wrote data: inserts=%d batches=%d",
+				after.MessageInserts-before.MessageInserts, after.Batches-before.Batches)
+		}
+	})
+
+	t.Run("dedup_queue_distinct_and_duplicate_sublinear", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		if err := e.CreateQueue(ctx, "dedup-q", QueueConfig{DedupWindowMs: 60_000}); err != nil {
+			t.Fatal(err)
+		}
+		// Warm route once.
+		if _, err := e.SendOne(ctx, "dedup-q", OutMessage{MessageID: "warm", Body: []byte("w")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Receive(ctx, "dedup-q", ReceiveOptions{MaxMessages: 4, Mode: ReceiveAndDelete}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 16 distinct MessageIDs concurrently -> sublinear via pipelined transactional batches.
+		distinctSeqs := make([]int64, conc)
+		runBurst(t, f, maxWriteRq, false, func(i int) error {
+			seq, err := e.SendOne(ctx, "dedup-q", OutMessage{
+				MessageID: fmt.Sprintf("uniq-%d", i),
+				Body:      []byte(fmt.Sprintf("body-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			distinctSeqs[i] = seq
+			return nil
+		})
+		seen := make(map[int64]bool, conc)
+		for _, s := range distinctSeqs {
+			if s <= 0 || seen[s] {
+				t.Fatalf("distinct dedup seq invalid/duplicate: %v", distinctSeqs)
+			}
+			seen[s] = true
+		}
+
+		// 16 identical MessageIDs concurrently -> sublinear collapse to 1 row.
+		dupSeqs := make([]int64, conc)
+		runBurst(t, f, maxWriteRq, false, func(i int) error {
+			seq, err := e.SendOne(ctx, "dedup-q", OutMessage{
+				MessageID: "same-key",
+				Body:      []byte("identical-body"),
+			})
+			if err != nil {
+				return err
+			}
+			dupSeqs[i] = seq
+			return nil
+		})
+		for i := 1; i < conc; i++ {
+			if dupSeqs[i] != dupSeqs[0] || dupSeqs[0] <= 0 {
+				t.Fatalf("concurrent dedup did not collapse: %v", dupSeqs)
+			}
+		}
+		// Conflicting body on same-key returns ErrDedupConflict in 1 RTT.
+		if _, err := e.SendOne(ctx, "dedup-q", OutMessage{MessageID: "same-key", Body: []byte("different-body")}); !errors.Is(err, ErrDedupConflict) {
+			t.Fatalf("dedup conflict err=%v, want ErrDedupConflict", err)
+		}
+		if st, err := e.Stats(ctx, "dedup-q"); err != nil || st.Active != conc+1 {
+			t.Fatalf("dedup-q active=%d err=%v, want %d", st.Active, err, conc+1)
+		}
+	})
+
+	t.Run("cold_cache_topic_burst_sublinear", func(t *testing.T) {
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		// Subscribe without sending ANY warm-up message (tcache is completely cold).
+		if err := e.Subscribe(ctx, "cold-topic", "cold.a", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Subscribe(ctx, "cold-topic", "cold.b", &Filter{Expr: `subject == "go"`}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Singleflight read-pool warm-up (1 RTT) + coalesced multi-sub INSERT pipeline (1-2 RTT).
+		runBurst(t, f, maxWriteRq+1, true, func(i int) error {
+			seq, err := e.SendOne(ctx, "cold-topic", OutMessage{
+				MessageID: fmt.Sprintf("cold-%d", i),
+				Subject:   "go",
+				Body:      []byte(fmt.Sprintf("cold-body-%d", i)),
+			})
+			if err != nil {
+				return err
+			}
+			if seq <= 0 {
+				return fmt.Errorf("seq=%d", seq)
+			}
+			return nil
+		})
+		for _, sub := range []string{"cold.a", "cold.b"} {
+			if st, err := e.Stats(ctx, sub); err != nil || st.Active != conc {
+				t.Fatalf("cold %s active=%d err=%v, want %d", sub, st.Active, err, conc)
+			}
+		}
+	})
+}
+
+// TestRemoteHTTPHranaSemanticParity runs the core functional, filter, ordering,
+// TTL, dedup, scheduling, lifecycle, and settlement contracts on BOTH local
+// SQLite and remote HTTP Hrana (exercising all 1-RTT fast paths, multi-sub
+// fan-out, 0-match read fence, cold warm-up, and pipelined dedup) and verifies
+// identical caller-observable semantics across backends.
+func TestRemoteHTTPHranaSemanticParity(t *testing.T) {
+	type backendFactory func(t *testing.T, nowFn func() int64) (*Engine, func(sqlStmt string, args ...any) error)
+	backends := []struct {
+		name   string
+		remote bool
+		open   backendFactory
+	}{
+		{
+			name:   "local_sqlite",
+			remote: false,
+			open: func(t *testing.T, nowFn func() int64) (*Engine, func(string, ...any) error) {
+				t.Helper()
+				e, err := Open(context.Background(), Options{
+					DB:                "file:" + filepath.Join(t.TempDir(), "local.db"),
+					DisableBackground: true,
+					Now:               nowFn,
+					Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Close() })
+				return e, func(stmt string, args ...any) error {
+					_, err := e.db.exec(context.Background(), stmt, args...)
+					return err
+				}
+			},
+		},
+		{
+			name:   "remote_http_hrana",
+			remote: true,
+			open: func(t *testing.T, nowFn func() int64) (*Engine, func(string, ...any) error) {
+				t.Helper()
+				f := newSQLiteHranaFixture(t)
+				e, err := Open(context.Background(), Options{
+					DB:                      f.dsn,
+					DisableBackground:       true,
+					PreserveUnexpiredLeases: true,
+					Now:                     nowFn,
+					Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Close() })
+				if !e.db.isRemoteHTTP() {
+					t.Fatal("expected HTTP Hrana remote engine")
+				}
+				return e, func(stmt string, args ...any) error {
+					_, err := f.db.ExecContext(context.Background(), stmt, args...)
+					return err
+				}
+			},
+		},
+	}
+
+	for _, b := range backends {
+		b := b
+		t.Run(b.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			var clock atomic.Int64
+			clock.Store(1_700_000_000_000) // 2023-11-14T22:13:20Z (Second == 20)
+			e, rawExec := b.open(t, clock.Load)
+
+			// 1. All fields round-trip including embedded NULs, Unicode, empty & nil body.
+			if err := e.CreateQueue(ctx, "fields", QueueConfig{}); err != nil {
+				t.Fatal(err)
+			}
+			in := OutMessage{
+				Body:          []byte("body \x00\x01 \U0001f680 \u4e2d\u6587 \xff\xfe"),
+				MessageID:     "msg-123\x00tail",
+				GroupID:       "grp\x00A",
+				CorrelationID: "corr\x009",
+				ReplyTo:       "reply\x00q",
+				Subject:       "orders.eu\x00new",
+				ContentType:   "application/json",
+				Properties:    map[string]string{"tenant": "acme", "\u952e": "\u503c\U0001f680", "empty": ""},
+			}
+			if _, err := e.SendOne(ctx, "fields", in); err != nil {
+				t.Fatalf("send all fields: %v", err)
+			}
+			if _, err := e.SendOne(ctx, "fields", OutMessage{Body: nil}); err != nil {
+				t.Fatalf("send nil body: %v", err)
+			}
+			if _, err := e.SendOne(ctx, "fields", OutMessage{Body: []byte{}}); err != nil {
+				t.Fatalf("send empty body: %v", err)
+			}
+			got, err := e.Receive(ctx, "fields", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("recv fields: len=%d err=%v", len(got), err)
+			}
+			m := got[0]
+			if !bytes.Equal(m.Body, in.Body) || m.MessageID != in.MessageID || m.GroupID != in.GroupID ||
+				m.CorrelationID != in.CorrelationID || m.ReplyTo != in.ReplyTo || m.Subject != in.Subject ||
+				m.ContentType != in.ContentType || !reflect.DeepEqual(m.Properties, in.Properties) {
+				t.Fatalf("fields mismatch:\ngot  %+v\nwant %+v", m, in)
+			}
+			if err := e.Complete(ctx, "fields", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				em, err := e.Receive(ctx, "fields", ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete})
+				if err != nil || len(em) != 1 || len(em[0].Body) != 0 {
+					t.Fatalf("empty/nil body %d: got=%+v err=%v", i, em, err)
+				}
+			}
+
+			// 2. Multi-sub topic fan-out + complex filters (subject_parts, properties,
+			//    body_json, body_text, fail-closed bad JSON, 0-match no-op, re-subscribe,
+			//    external filter drift, and per-sub DefaultTTLMs).
+			if err := e.Subscribe(ctx, "orders", "orders.all", nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "orders", "orders.eu", &Filter{Expr: `len(subject_parts) >= 2 && subject_parts[1] == "eu"`}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "orders", "orders.big", &Filter{Expr: `body_json.amount > 100 && properties["vip"] == "true"`}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CreateQueue(ctx, "orders.big", QueueConfig{Kind: "subscription", DefaultTTLMs: 5_000}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "orders", "orders.text", &Filter{Expr: `body_text contains "URGENT"`}); err != nil {
+				t.Fatal(err)
+			}
+			// Matches orders.all, orders.eu, orders.big (3 subs at once!)
+			seqMulti, err := e.SendOne(ctx, "orders", OutMessage{
+				Subject:     "order.eu.created",
+				ContentType: "application/json",
+				Properties:  map[string]string{"vip": "true"},
+				Body:        []byte(`{"amount":250}`),
+			})
+			if err != nil || seqMulti <= 0 {
+				t.Fatalf("multi-sub send: seq=%d err=%v", seqMulti, err)
+			}
+			// Verify per-sub DefaultTTLMs ceiling applied to orders.big (5s) vs unlimited on orders.all (0).
+			allPeek, err := e.Peek(ctx, "orders.all", PeekOptions{Max: 5})
+			if err != nil || len(allPeek) != 1 || allPeek[0].ExpiresAtMs != 0 {
+				t.Fatalf("orders.all peek=%+v err=%v", allPeek, err)
+			}
+			bigPeek, err := e.Peek(ctx, "orders.big", PeekOptions{Max: 5})
+			if err != nil || len(bigPeek) != 1 || bigPeek[0].ExpiresAtMs != clock.Load()+5_000 {
+				t.Fatalf("orders.big peek=%+v want expires=%d err=%v", bigPeek, clock.Load()+5_000, err)
+			}
+			// SendOrder returns last matched sub's seq (sorted: orders.all < orders.big < orders.eu -> orders.eu).
+			euPeek, err := e.Peek(ctx, "orders.eu", PeekOptions{Max: 5})
+			if err != nil || len(euPeek) != 1 || euPeek[0].SeqNumber != seqMulti {
+				t.Fatalf("orders.eu peek=%+v want seq=%d err=%v", euPeek, seqMulti, err)
+			}
+			// Fail-closed bad JSON body must not route to orders.big, only orders.all + orders.text.
+			if _, err := e.SendOne(ctx, "orders", OutMessage{
+				Subject:     "order.us.created",
+				ContentType: "application/json",
+				Properties:  map[string]string{"vip": "true"},
+				Body:        []byte(`not-json URGENT`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := e.Stats(ctx, "orders.text"); err != nil || st.Active != 1 {
+				t.Fatalf("orders.text active=%d err=%v, want 1", st.Active, err)
+			}
+			if st, err := e.Stats(ctx, "orders.big"); err != nil || st.Active != 1 {
+				t.Fatalf("orders.big should fail-closed on bad JSON: active=%d err=%v", st.Active, err)
+			}
+			// Re-subscribe orders.all with narrow filter -> 0-match publish returns (0, nil).
+			if err := e.Subscribe(ctx, "orders", "orders.all", &Filter{Expr: `subject == "only-this"`}); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := e.SendOne(ctx, "orders", OutMessage{Subject: "unmatched", Body: []byte("drop")}); err != nil || seq != 0 {
+				t.Fatalf("zero-match publish: seq=%d err=%v, want 0/nil", seq, err)
+			}
+			// External filter drift on cached zero-match topic must be detected and routed.
+			if err := rawExec(`UPDATE subscriptions SET filter_json=NULL WHERE topic='orders' AND subscription='orders.all'`); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := e.SendOne(ctx, "orders", OutMessage{Subject: "after-drift", Body: []byte("caught")}); err != nil || seq <= 0 {
+				t.Fatalf("post-drift publish: seq=%d err=%v, want >0/nil", seq, err)
+			}
+
+			// 3. Time-dependent filter (enqueued_at / visible_at) + Schedule + Cancel.
+			if err := e.Subscribe(ctx, "timed", "timed.delayed", &Filter{Expr: `visible_at - enqueued_at >= minutes(5)`}); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := e.SendOne(ctx, "timed", OutMessage{Body: []byte("immediate")}); err != nil || seq != 0 {
+				t.Fatalf("immediate send against delay filter: seq=%d err=%v, want 0", seq, err)
+			}
+			schedAt := clock.Load() + (10 * time.Minute).Milliseconds()
+			schedSeq, err := e.Schedule(ctx, "timed", OutMessage{Body: []byte("delayed"), TTLMs: 30_000}, schedAt)
+			if err != nil || schedSeq <= 0 {
+				t.Fatalf("scheduled send against delay filter: seq=%d err=%v", schedSeq, err)
+			}
+			sp, err := e.Peek(ctx, "timed.delayed", PeekOptions{State: StateScheduled})
+			if err != nil || len(sp) != 1 || sp[0].VisibleAtMs != schedAt || sp[0].ExpiresAtMs != schedAt+30_000 {
+				t.Fatalf("scheduled peek=%+v err=%v", sp, err)
+			}
+			if err := e.Cancel(ctx, "timed.delayed", schedSeq); err != nil {
+				t.Fatalf("cancel scheduled: %v", err)
+			}
+
+			// 4. Ordering modes: GroupFIFO (required GroupID + per-group HOL) & StrictFIFO.
+			if err := e.CreateQueue(ctx, "gfifo", QueueConfig{Ordering: OrderGroupFIFO}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{Body: []byte("no-group")}); !errors.Is(err, ErrGroupRequired) {
+				t.Fatalf("missing group err=%v, want ErrGroupRequired", err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{GroupID: "A", Body: []byte("a1")}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{GroupID: "A", Body: []byte("a2")}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "gfifo", OutMessage{GroupID: "B", Body: []byte("b1")}); err != nil {
+				t.Fatal(err)
+			}
+			g1, err := e.Receive(ctx, "gfifo", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(g1) != 1 || string(g1[0].Body) != "a1" {
+				t.Fatalf("gfifo 1st=%+v err=%v", g1, err)
+			}
+			// Group A is locked, so 2nd receive must skip a2 and deliver b1.
+			g2, err := e.Receive(ctx, "gfifo", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(g2) != 1 || string(g2[0].Body) != "b1" {
+				t.Fatalf("gfifo 2nd=%+v err=%v, want b1", g2, err)
+			}
+			// Complete a1 -> now a2 unlocks.
+			if err := e.Complete(ctx, "gfifo", g1[0].SeqNumber, g1[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+			g3, err := e.Receive(ctx, "gfifo", ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(g3) != 1 || string(g3[0].Body) != "a2" {
+				t.Fatalf("gfifo 3rd=%+v err=%v, want a2", g3, err)
+			}
+
+			// 5. Dedup semantics (direct + topic): replay, conflict (SendOne vs 1-msg Send),
+			//    content-addressed empty MessageID, window expiry.
+			if err := e.CreateQueue(ctx, "dd", QueueConfig{DedupWindowMs: 10_000}); err != nil {
+				t.Fatal(err)
+			}
+			d1, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v1")})
+			if err != nil || d1 <= 0 {
+				t.Fatalf("dedup 1: %d %v", d1, err)
+			}
+			d2, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v1")})
+			if err != nil || d2 != d1 {
+				t.Fatalf("dedup replay: got=%d want=%d err=%v", d2, d1, err)
+			}
+			if _, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v2")}); !errors.Is(err, ErrDedupConflict) {
+				t.Fatalf("SendOne dedup conflict=%v, want ErrDedupConflict", err)
+			}
+			// 1-message batch Send must return ([]int64{0}, nil) on conflict, matching local contract.
+			batchSeqs, err := e.Send(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v2")})
+			if err != nil || len(batchSeqs) != 1 || batchSeqs[0] != 0 {
+				t.Fatalf("Send(1-msg) dedup conflict: seqs=%v err=%v, want [0]/nil", batchSeqs, err)
+			}
+			// Content-addressed empty MessageID dedup.
+			c1, err := e.SendOne(ctx, "dd", OutMessage{Body: []byte("same-content")})
+			if err != nil || c1 <= 0 {
+				t.Fatal(err)
+			}
+			c2, err := e.SendOne(ctx, "dd", OutMessage{Body: []byte("same-content")})
+			if err != nil || c2 != c1 {
+				t.Fatalf("content dedup: %d != %d err=%v", c2, c1, err)
+			}
+			// Dedup on a filtered topic subscription.
+			if err := e.Subscribe(ctx, "dd-topic", "dd-topic.sub", &Filter{Expr: `subject == "pay"`}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CreateQueue(ctx, "dd-topic.sub", QueueConfig{Kind: "subscription", DedupWindowMs: 10_000}); err != nil {
+				t.Fatal(err)
+			}
+			td1, err := e.SendOne(ctx, "dd-topic", OutMessage{Subject: "pay", MessageID: "tk1", Body: []byte("p1")})
+			if err != nil || td1 <= 0 {
+				t.Fatalf("topic dedup 1: %d %v", td1, err)
+			}
+			td2, err := e.SendOne(ctx, "dd-topic", OutMessage{Subject: "pay", MessageID: "tk1", Body: []byte("p1")})
+			if err != nil || td2 != td1 {
+				t.Fatalf("topic dedup replay: %d != %d err=%v", td2, td1, err)
+			}
+			if _, err := e.SendOne(ctx, "dd-topic", OutMessage{Subject: "pay", MessageID: "tk1", Body: []byte("p2")}); !errors.Is(err, ErrDedupConflict) {
+				t.Fatalf("topic dedup conflict=%v, want ErrDedupConflict", err)
+			}
+			// Advance past dedup window -> same key inserts a fresh row.
+			clock.Add(15_000)
+			d3, err := e.SendOne(ctx, "dd", OutMessage{MessageID: "k1", Body: []byte("v2")})
+			if err != nil || d3 <= d1 {
+				t.Fatalf("post-window dedup send: d3=%d d1=%d err=%v", d3, d1, err)
+			}
+
+			// 6. Fixed-lifetime subscription expiry mid-flight.
+			if err := e.SubscribeWithOptions(ctx, "ephem", "ephem.short", nil, SubscribeOptions{TTLMs: 5_000}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Subscribe(ctx, "ephem", "ephem.perm", nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "ephem", OutMessage{Body: []byte("before-exp")}); err != nil {
+				t.Fatal(err)
+			}
+			clock.Add(6_000)
+			if _, err := e.SendOne(ctx, "ephem", OutMessage{Body: []byte("after-exp")}); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := e.Stats(ctx, "ephem.perm"); err != nil || st.Active != 2 {
+				t.Fatalf("ephem.perm active=%d err=%v, want 2", st.Active, err)
+			}
+			if _, err := e.Stats(ctx, "ephem.short"); !errors.Is(err, ErrQueueNotFound) {
+				t.Fatalf("expired sub stats err=%v, want ErrQueueNotFound", err)
+			}
+
+			// 7. Settlement verbs + AttemptID replay + force delete race leaves 0 orphans.
+			if err := e.CreateQueue(ctx, "settle", QueueConfig{MaxDeliveryCount: 3}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SendOne(ctx, "settle", OutMessage{Body: []byte("s1")}); err != nil {
+				t.Fatal(err)
+			}
+			r1, err := e.Receive(ctx, "settle", ReceiveOptions{MaxMessages: 1, AttemptID: "att-parity"})
+			if err != nil || len(r1) != 1 {
+				t.Fatalf("attempt recv: %+v %v", r1, err)
+			}
+			r2, err := e.Receive(ctx, "settle", ReceiveOptions{MaxMessages: 1, AttemptID: "att-parity"})
+			if err != nil || len(r2) != 1 || r2[0].LockToken != r1[0].LockToken || r2[0].DeliveryCount != r1[0].DeliveryCount {
+				t.Fatalf("attempt replay mismatch: %+v vs %+v (err=%v)", r2, r1, err)
+			}
+			if err := e.Defer(ctx, "settle", r1[0].SeqNumber, r1[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+			def, err := e.ReceiveDeferred(ctx, "settle", r1[0].SeqNumber)
+			if err != nil || len(def) != 1 {
+				t.Fatalf("receive deferred: %+v %v", def, err)
+			}
+			if err := e.Complete(ctx, "settle", def[0].SeqNumber, def[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Complete(ctx, "settle", def[0].SeqNumber, def[0].LockToken); err != nil {
+				t.Fatalf("idempotent complete replay: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemoteSendCoalescingAndFastPathEdgeCases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. sendMergeSize & pipeline row helper unit coverage.
+	if _, ok := sendMergeSize(nil); ok {
+		t.Fatal("sendMergeSize(nil) should be false")
+	}
+	if _, ok := sendMergeSize(&sendOneFastPlan{body: make([]byte, maxSendPipelineBytes)}); ok {
+		t.Fatal("oversized body should exceed maxSendPipelineBytes")
+	}
+	if n, ok := sendMergeSize(&sendOneFastPlan{
+		dedup:  true,
+		roster: []fastTopicSubFence{{name: "t.a", filterJSON: `{"subject":"a"}`}},
+	}); !ok || n <= 1024 {
+		t.Fatalf("dedup sendMergeSize n=%d ok=%v", n, ok)
+	}
+	if s, ok := pipelineRowQueueName("q1"); !ok || s != "q1" {
+		t.Fatalf("pipelineRowQueueName(string) = %q, %v", s, ok)
+	}
+	if s, ok := pipelineRowQueueName([]byte("q2")); !ok || s != "q2" {
+		t.Fatalf("pipelineRowQueueName([]byte) = %q, %v", s, ok)
+	}
+	if _, ok := pipelineRowQueueName(42); ok {
+		t.Fatal("pipelineRowQueueName(int) should fail")
+	}
+	if s, valid, ok := pipelineRowNullableString(nil); !ok || valid || s != "" {
+		t.Fatalf("pipelineRowNullableString(nil) = %q %v %v", s, valid, ok)
+	}
+	if s, valid, ok := pipelineRowNullableString("h1"); !ok || !valid || s != "h1" {
+		t.Fatalf("pipelineRowNullableString(string) = %q %v %v", s, valid, ok)
+	}
+	if s, valid, ok := pipelineRowNullableString([]byte("h2")); !ok || !valid || s != "h2" {
+		t.Fatalf("pipelineRowNullableString([]byte) = %q %v %v", s, valid, ok)
+	}
+	if _, _, ok := pipelineRowNullableString(123); ok {
+		t.Fatal("pipelineRowNullableString(int) should fail")
+	}
+
+	// 2. Local engine skips remote fast/coalesce paths cleanly.
+	localEng, err := Open(ctx, Options{DB: ":memory:", DisableBackground: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localEng.Close()
+	if _, ok := localEng.planSendOneFastRemote(ctx, "q", OutMessage{}, 0, StateActive); ok {
+		t.Fatal("local engine should not build remote fast plan")
+	}
+	if _, _, outcome, _, err := localEng.coalesceFastSend(ctx, &sendOneFastPlan{}); outcome != sendCoalesceSkipped || err != nil {
+		t.Fatalf("local coalesceFastSend outcome=%v err=%v", outcome, err)
+	}
+
+	// Direct unit tests of applyPipelinedTopicResult & applyPipelinedDedupResult
+	// for fence miss, malformed shapes, StateScheduled, dedup replay, and conflict.
+	g := &sendGroup{e: localEng}
+	notified := map[string]int{}
+	addNotify := func(q string) { notified[q]++ }
+	topicPlan := &sendOneFastPlan{
+		routeName: "tp",
+		fanout:    true,
+		forced:    StateScheduled,
+		matched:   []fastTopicMatched{{name: "tp.a"}, {name: "tp.b"}},
+	}
+	tm := &sendMember{plan: topicPlan}
+	if r := g.applyPipelinedTopicResult(tm, libsqlcompat.PipelineStepResult{}, addNotify); r.outcome != sendCoalesceFallbackToTx || !r.invalidate {
+		t.Fatalf("topic 0 rows=%+v, want fallback+invalidate", r)
+	}
+	if r := g.applyPipelinedTopicResult(tm, libsqlcompat.PipelineStepResult{Rows: [][]any{{int64(1), "tp.a"}}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("topic short rows=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedTopicResult(tm, libsqlcompat.PipelineStepResult{Rows: [][]any{{int64(1)}, {int64(2)}}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("topic narrow rows=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedTopicResult(tm, libsqlcompat.PipelineStepResult{Rows: [][]any{{int64(0), "tp.a"}, {int64(2), "tp.b"}}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("topic invalid seq=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedTopicResult(tm, libsqlcompat.PipelineStepResult{Rows: [][]any{{int64(1), "tp.a"}, {int64(2), "tp.other"}}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("topic missing last=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedTopicResult(tm, libsqlcompat.PipelineStepResult{Rows: [][]any{{int64(11), "tp.a"}, {int64(12), "tp.b"}}}, addNotify); r.err != nil || r.seq != 12 {
+		t.Fatalf("topic scheduled ok=%+v, want seq 12", r)
+	}
+
+	dedupPlan := &sendOneFastPlan{
+		routeName:   "dq",
+		targetQueue: "dq",
+		dedup:       true,
+		dedupHash:   "hash-a",
+		forced:      StateScheduled,
+	}
+	dm := &sendMember{plan: dedupPlan}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: make([][][]any, 3)}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("dedup wrong batch len=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(1), "extra"}}, nil, nil, nil}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("dedup bad insert width=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(0)}}, nil, nil, nil}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("dedup bad insert seq=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(21)}}, nil, nil, nil}}, addNotify); r.err != nil || r.seq != 21 {
+		t.Fatalf("dedup scheduled insert=%+v, want seq 21", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: make([][][]any, 5)}, addNotify); r.outcome != sendCoalesceFallbackToTx || !r.invalidate {
+		t.Fatalf("dedup fence miss=%+v, want fallback+invalidate", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(1)}}, nil}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("dedup bad lookup width=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(0), "hash-a"}}, nil}}, addNotify); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("dedup bad lookup seq=%+v, want ErrOutcomeUnknown", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(33), "hash-a"}}, nil}}, addNotify); r.err != nil || r.seq != 33 || r.conflict {
+		t.Fatalf("dedup replay=%+v, want seq 33", r)
+	}
+	if r := g.applyPipelinedDedupResult(dm, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(33), "hash-other"}}, nil}}, addNotify); r.err != nil || !r.conflict {
+		t.Fatalf("dedup conflict=%+v, want conflict=true", r)
+	}
+
+	// 3. buildNoopFenceArgs & buildDedupSteps(forceNoop=true) coverage.
+	if args := (&sendOneFastPlan{targetQueue: "q", forced: StateActive}).buildNoopFenceArgs(); len(args) != 18 {
+		t.Fatalf("direct noop args len=%d, want 18", len(args))
+	}
+	if args := (&sendOneFastPlan{fanout: true, topic: "t", forced: StateActive, matched: []fastTopicMatched{{name: "t.1"}}, roster: []fastTopicSubFence{{name: "t.1"}}}).buildNoopFenceArgs(); len(args) == 0 {
+		t.Fatal("single-sub topic noop args empty")
+	}
+	if args := (&sendOneFastPlan{fanout: true, topic: "t", forced: StateActive, matched: []fastTopicMatched{{name: "t.1"}, {name: "t.2"}}, roster: []fastTopicSubFence{{name: "t.1"}, {name: "t.2"}}}).buildNoopFenceArgs(); len(args) == 0 {
+		t.Fatal("multi-sub topic noop args empty")
+	}
+	if steps, ok := (&sendOneFastPlan{targetQueue: "q", dedup: true, forced: StateActive}).buildDedupSteps(0, true); !ok || len(steps) != 5 {
+		t.Fatalf("direct dedup noop steps len=%d ok=%v", len(steps), ok)
+	}
+	if steps, ok := (&sendOneFastPlan{fanout: true, topic: "t", targetQueue: "t.1", dedup: true, forced: StateActive, roster: []fastTopicSubFence{{name: "t.1"}}}).buildDedupSteps(0, true); !ok || len(steps) != 5 {
+		t.Fatalf("topic dedup noop steps len=%d ok=%v", len(steps), ok)
+	}
+
+	// 4. Real Hrana fixture: fallbacks, Schedule fast/pipelined paths, clock-expiry drift,
+	// canceled coalesceFastSend, and warmRemoteRoute edge cases.
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	var clock atomic.Int64
+	clock.Store(1_700_000_000_000)
+	e.now = func() int64 { return clock.Load() }
+
+	// warmRemoteRoute with pre-canceled ctx and nonexistent queue.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	e.warmRemoteRoute(canceledCtx, "no-such-queue")
+	e.warmRemoteRoute(ctx, "no-such-queue")
+
+	// Pre-canceled coalesceFastSend returns ctx.Err().
+	if _, _, outcome, _, err := e.coalesceFastSend(canceledCtx, &sendOneFastPlan{targetQueue: "q"}); outcome != sendCoalesceSkipped || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled coalesceFastSend outcome=%v err=%v", outcome, err)
+	}
+
+	// Dedup direct queue: invalid UTF-8 MessageID falls back cleanly; Schedule uses fast dedup path.
+	if err := e.CreateQueue(ctx, "dd", QueueConfig{DedupWindowMs: 60_000}); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := e.SendOne(ctx, "dd", OutMessage{Body: []byte("badutf"), MessageID: "bad-\xff"}); err != nil || seq <= 0 {
+		t.Fatalf("invalid UTF-8 dedup SendOne seq=%d err=%v", seq, err)
+	}
+	if seq, err := e.Schedule(ctx, "dd", OutMessage{Body: []byte("sched-dd"), MessageID: "s-dd"}, clock.Load()+60_000); err != nil || seq <= 0 {
+		t.Fatalf("fast dedup Schedule seq=%d err=%v", seq, err)
+	}
+
+	// Multi-sub topic with dedup falls back cleanly to inTx and succeeds.
+	if err := e.Subscribe(ctx, "mdd", "mdd.a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CreateQueue(ctx, "mdd.a", QueueConfig{Kind: "subscription", DedupWindowMs: 60_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Subscribe(ctx, "mdd", "mdd.b", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CreateQueue(ctx, "mdd.b", QueueConfig{Kind: "subscription", DedupWindowMs: 60_000}); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := e.SendOne(ctx, "mdd", OutMessage{Body: []byte("both"), MessageID: "mdd-1"}); err != nil || seq <= 0 {
+		t.Fatalf("multi-sub dedup fallback seq=%d err=%v", seq, err)
+	}
+
+	// GroupFIFO topic missing GroupID falls back cleanly to ErrGroupRequired.
+	if err := e.Subscribe(ctx, "gtopic", "gtopic.a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CreateQueue(ctx, "gtopic.a", QueueConfig{Kind: "subscription", Ordering: OrderGroupFIFO}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "gtopic", OutMessage{Body: []byte("nogrp")}); !errors.Is(err, ErrGroupRequired) {
+		t.Fatalf("GroupFIFO topic missing GroupID err=%v, want ErrGroupRequired", err)
+	}
+
+	// Topic exceeding maxFastTopicSubs (>32 subs) falls back cleanly and fans out to all 33.
+	for i := 0; i < maxFastTopicSubs+1; i++ {
+		sub := fmt.Sprintf("wide.s%02d", i)
+		if err := e.Subscribe(ctx, "wide", sub, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seq, err := e.SendOne(ctx, "wide", OutMessage{Body: []byte("fan33")}); err != nil || seq <= 0 {
+		t.Fatalf("wide topic (>32 subs) SendOne seq=%d err=%v", seq, err)
+	}
+
+	// Expiring subscription: zero-match fast probe & dedup fast send expire mid-flight -> fallback cleanly.
+	if err := e.SubscribeWithOptions(ctx, "exp", "exp.s1", &Filter{Expr: `subject == "yes"`}, SubscribeOptions{TTLMs: 10_000}); err != nil {
+		t.Fatal(err)
+	}
+	// Warm route cache with zero-match send.
+	if seq, err := e.SendOne(ctx, "exp", OutMessage{Body: []byte("no"), Subject: "no"}); err != nil || seq != 0 {
+		t.Fatalf("warm zero-match seq=%d err=%v", seq, err)
+	}
+	planZero, ok := e.planSendOneFastRemote(ctx, "exp", OutMessage{Body: []byte("no"), Subject: "no"}, 0, StateActive)
+	if !ok || !planZero.zeroMatch {
+		t.Fatalf("expected zeroMatch plan, ok=%v plan=%+v", ok, planZero)
+	}
+	// Expiring dedup subscription plan: expire clock and verify tryDedupSendFastRemote drift handling.
+	if err := e.SubscribeWithOptions(ctx, "expd", "expd.s1", nil, SubscribeOptions{TTLMs: 10_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CreateQueue(ctx, "expd.s1", QueueConfig{Kind: "subscription", DedupWindowMs: 60_000}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "expd", OutMessage{Body: []byte("live"), MessageID: "live-1"}); err != nil {
+		t.Fatal(err)
+	}
+	planDedupExp, ok := e.planSendOneFastRemote(ctx, "expd", OutMessage{Body: []byte("after"), MessageID: "after-1"}, 0, StateActive)
+	if !ok || !planDedupExp.dedup {
+		t.Fatalf("expected dedup plan, ok=%v", ok)
+	}
+	clock.Add(20_000) // past expiry
+	if handled, err := e.tryZeroMatchTopicFastRemote(ctx, planZero); err != nil || handled {
+		t.Fatalf("expired zero-match probe handled=%v err=%v, want (false, nil)", handled, err)
+	}
+	if _, _, handled, err := e.tryDedupSendFastRemote(ctx, planDedupExp, nil); err != nil || handled {
+		t.Fatalf("expired dedup fast send handled=%v err=%v, want (false, nil)", handled, err)
+	}
+
+	// Hold writer permit while two callers join a sendGroup: one cancels before dispatch
+	// and another has an expired plan (buildPipelineStmt -> !valid -> fallback), plus a third
+	// runs Schedule in the pipeline (StateScheduled).
+	if err := e.CreateQueue(ctx, "pipe-q", QueueConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "pipe-q", OutMessage{Body: []byte("warm")}); err != nil {
+		t.Fatal(err)
+	}
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("pipe-q", OutMessage{Body: []byte("hold")}); err != nil {
+				return err
+			}
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+
+	cancelMemberCtx, cancelMember := context.WithCancel(ctx)
+	cancelErr := make(chan error, 1)
+	schedErr := make(chan error, 1)
+	go func() {
+		_, err := e.SendOne(cancelMemberCtx, "pipe-q", OutMessage{Body: []byte("cancel-me")})
+		cancelErr <- err
+	}()
+	go func() {
+		seq, err := e.Schedule(ctx, "pipe-q", OutMessage{Body: []byte("sched-pipe")}, clock.Load()+60_000)
+		if err == nil && seq <= 0 {
+			err = fmt.Errorf("unexpected seq=%d", seq)
+		}
+		schedErr <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := e.db.writer.sendGroups
+		var members int
+		if tail := e.db.writer.normal.Back(); tail != nil && tail.Value.(*remoteWriteWaiter).send != nil {
+			members = len(tail.Value.(*remoteWriteWaiter).send.members)
+		}
+		e.db.writer.mu.Unlock()
+		if n == 1 && members == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("expected 1 sendGroup with 2 members, got groups=%d members=%d", n, members)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelMember()
+	if err := <-cancelErr; !errors.Is(err, context.Canceled) {
+		close(release)
+		t.Fatalf("canceled queued sendGroup member err=%v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatalf("holder failed: %v", err)
+	}
+	if err := <-schedErr; err != nil {
+		t.Fatalf("pipelined Schedule failed: %v", err)
+	}
+
+	// Closing DB guard in coalesceFastSend returns skipped cleanly.
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, outcome, _, err := e.coalesceFastSend(ctx, &sendOneFastPlan{targetQueue: "pipe-q"}); outcome != sendCoalesceSkipped || err != nil {
+		t.Fatalf("closed coalesceFastSend outcome=%v err=%v", outcome, err)
 	}
 }
