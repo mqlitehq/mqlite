@@ -21,11 +21,15 @@ import (
 
 // Re-exported sentinel errors so callers can use errors.Is on either mode.
 var (
-	ErrLockLost             = engine.ErrLockLost
-	ErrUnauthenticated      = engine.ErrUnauthenticated
-	ErrPermissionDenied     = engine.ErrPermissionDenied
-	ErrKeyConflict          = engine.ErrKeyConflict
-	ErrOutcomeUnknown       = engine.ErrOutcomeUnknown
+	ErrLockLost         = engine.ErrLockLost
+	ErrUnauthenticated  = engine.ErrUnauthenticated
+	ErrPermissionDenied = engine.ErrPermissionDenied
+	ErrKeyConflict      = engine.ErrKeyConflict
+	ErrOutcomeUnknown   = engine.ErrOutcomeUnknown
+	// ErrUnavailable reports temporary overload, backpressure, or broker draining
+	// when no mutation was committed. Unlike ErrOutcomeUnknown, callers may retry
+	// with backoff (and honor any Retry-After header from the broker).
+	ErrUnavailable          = engine.ErrUnavailable
 	ErrInvalidArgument      = engine.ErrInvalidArgument
 	ErrNotFound             = engine.ErrNotFound
 	ErrUnsupported          = engine.ErrUnsupported

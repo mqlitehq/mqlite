@@ -740,6 +740,8 @@ func storageErrorCode(err error) string {
 		return "closed"
 	case remoteProviderHTTPStatus(err) != 0 || unclassifiedProviderHTTPCode(err):
 		return "connection"
+	case errors.Is(err, ErrUnavailable):
+		return "busy"
 	case isBusyErr(err):
 		return "busy"
 	case isConnErr(err):

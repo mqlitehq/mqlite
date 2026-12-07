@@ -717,9 +717,14 @@ func (d *db) execUnobserved(ctx context.Context, query string, args ...any) (sql
 	// An issued write can have committed before an HTTP error or lost reply.
 	// Plain provider text cannot authorize replay; report the ambiguity.
 
-	if err != nil && d.remote && remoteWriteMayHaveCommitted(err) && !d.retryableWrite(err) {
-		// Keep broad transport safe-retry sentinels out of the public chain.
-		return res, unknownRemoteWrite(err)
+	if err != nil && d.remote {
+		if d.retryableWrite(err) {
+			return res, wrapExhaustedBusy(err)
+		}
+		if remoteWriteMayHaveCommitted(err) {
+			// Keep broad transport safe-retry sentinels out of the public chain.
+			return res, unknownRemoteWrite(err)
+		}
 	}
 	return res, err
 }
@@ -782,8 +787,13 @@ func (d *db) execFreshUnobserved(ctx context.Context, query string, buildArgs fu
 			break
 		}
 	}
-	if err != nil && d.remote && remoteWriteMayHaveCommitted(err) && !d.retryableWrite(err) {
-		return res, unknownRemoteWrite(err)
+	if err != nil && d.remote {
+		if d.retryableWrite(err) {
+			return res, wrapExhaustedBusy(err)
+		}
+		if remoteWriteMayHaveCommitted(err) {
+			return res, unknownRemoteWrite(err)
+		}
 	}
 	return res, err
 }
@@ -859,7 +869,7 @@ func (d *db) queryFreshMode(ctx context.Context, query string, buildArgs func() 
 			return err
 		}
 	}
-	return err
+	return wrapExhaustedBusy(err)
 }
 
 // queryFreshReadUnobserved uses the dedicated local file reader when available.
@@ -925,7 +935,7 @@ func (d *db) query(ctx context.Context, query string, args ...any) (*sql.Rows, e
 			return rows, err
 		}
 	}
-	return rows, err
+	return rows, wrapExhaustedBusy(err)
 }
 
 // queryRowScan runs a single-row query and scans it, retrying connection errors.
@@ -984,7 +994,7 @@ func (d *db) queryRowScanUnobserved(ctx context.Context, dest []any, query strin
 		}
 		return err
 	}
-	return err
+	return wrapExhaustedBusy(err)
 }
 
 // queryRowScanReadUnobserved runs a single-row observation probe on the
@@ -1214,7 +1224,10 @@ func (e *Engine) inTxMode(ctx context.Context, fn func(context.Context, *txn) er
 				return err
 			}
 			if e.db.retryableWrite(err) {
-				continue // Only a proven pre-execution rejection authorizes replay.
+				if i+1 < e.db.attempts() {
+					continue // Only a proven pre-execution rejection authorizes replay.
+				}
+				return wrapExhaustedBusy(err)
 			}
 			if e.db.remote && remoteWriteMayHaveCommitted(err) {
 				// Outcome-unknown commit transport error: the primary may have durably
@@ -1227,7 +1240,7 @@ func (e *Engine) inTxMode(ctx context.Context, fn func(context.Context, *txn) er
 		}
 		return nil
 	}
-	return err
+	return wrapExhaustedBusy(err)
 }
 
 func firstLine(s string) string {
