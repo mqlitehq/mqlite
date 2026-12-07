@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"math"
 	"time"
+	"unicode/utf8"
 
+	"github.com/mqlitehq/mqlite/internal/libsqlcompat"
 	"github.com/mqlitehq/mqlite/internal/receivegate"
 )
 
@@ -219,6 +221,17 @@ const remoteFirstClaimAttemptSQL = claimUpdatePrefix + claimFencedCandidate + cl
 const remoteFirstClaimStrictAttemptSQL = claimUpdatePrefix + claimFencedCandidate + claimAttemptGuard +
 	claimMessageEligibility + claimStrictHeadEligibility + remoteClaimCandidateSuffix
 
+// claimPrevTokenGuard gates follow-up claims inside a 1-RTT multi-message
+// remote claim batch so that if the fenced first claim matched zero rows (empty
+// queue, config drift, expired queue, or existing live attempt), every
+// subsequent claim statement short-circuits with zero side effects.
+const claimPrevTokenGuard = `
+      AND EXISTS (SELECT 1 FROM messages prev
+                   WHERE prev.queue=? AND prev.lock_token=? AND prev.state='locked')`
+
+const remoteChainedClaimSQL = claimUpdatePrefix + claimUnfencedCandidate + claimPrevTokenGuard +
+	claimMessageEligibility + claimGroupHeadEligibility + remoteClaimCandidateSuffix
+
 // Receive claims up to opts.MaxMessages messages (Peek-Lock by default), with
 // long-poll up to opts.WaitMs (clamped to 20s, §11.3).
 func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions) ([]*Message, error) {
@@ -345,8 +358,8 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 	}
 }
 
-// remoteProbeQueueActive checks queue liveness, whether up to 2 claimable
-// active messages exist, and (when attemptID != "") whether a live
+// remoteProbeQueueActive checks queue liveness, up to remoteReceiveProbeLimit
+// claimable active messages, and (when attemptID != "") whether a live
 // receive_attempts record already exists, using the remote read pool so empty
 // Receive polls — including managed Receiver polls with AttemptID — stay off
 // the single-writer admission queue.
@@ -356,59 +369,108 @@ func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue, attemptID st
 	var found bool
 	var probeNow int64
 	if attemptID == "" {
-		err = e.db.queryFresh(ctx, `
+		const probeSQL = `
 			SELECT q.lifecycle_state, q.expires_at,
 			       (SELECT COUNT(*) FROM (
 			          SELECT 1 FROM messages m
 			           WHERE m.queue=q.name AND m.state='active'
 			             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
-			           LIMIT 2))
+			           LIMIT ?))
 			  FROM queues q
-			 WHERE q.name=?`,
-			func() []any {
-				found = false
-				activeCount = 0
-				probeNow = e.now()
-				return []any{probeNow, probeNow, queue}
-			},
-			func(rows *sql.Rows) error {
-				if rows.Next() {
-					found = true
-					return rows.Scan(&state, &expiresAt, &activeCount)
+			 WHERE q.name=?`
+		sr, handled, perr := e.db.pipelineRead(ctx, func() libsqlcompat.PipelineStmt {
+			probeNow = e.now()
+			return libsqlcompat.PipelineStmt{
+				SQL:      probeSQL,
+				Args:     []any{probeNow, probeNow, remoteReceiveProbeLimit, queue},
+				WantRows: true,
+			}
+		})
+		if handled {
+			if perr != nil {
+				return 0, false, perr
+			}
+			if len(sr.Rows) > 0 && len(sr.Rows[0]) == 3 {
+				s, sOK := pipelineRowQueueName(sr.Rows[0][0])
+				exp, eOK := sr.Rows[0][1].(int64)
+				cnt, cOK := sr.Rows[0][2].(int64)
+				if !sOK || !eOK || !cOK {
+					return 0, false, fmt.Errorf("mqlite: invalid remote probe row")
 				}
-				return rows.Err()
-			})
+				found, state, expiresAt, activeCount = true, s, exp, int(cnt)
+			}
+		} else {
+			err = e.db.queryFresh(ctx, probeSQL,
+				func() []any {
+					found = false
+					activeCount = 0
+					probeNow = e.now()
+					return []any{probeNow, probeNow, remoteReceiveProbeLimit, queue}
+				},
+				func(rows *sql.Rows) error {
+					if rows.Next() {
+						found = true
+						return rows.Scan(&state, &expiresAt, &activeCount)
+					}
+					return rows.Err()
+				})
+		}
 	} else {
-		var attemptExists int
-		err = e.db.queryFresh(ctx, `
+		const probeAttemptSQL = `
 			SELECT q.lifecycle_state, q.expires_at,
 			       (SELECT COUNT(*) FROM (
 			          SELECT 1 FROM messages m
 			           WHERE m.queue=q.name AND m.state='active'
 			             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
-			           LIMIT 2)),
+			           LIMIT ?)),
 			       EXISTS(SELECT 1 FROM receive_attempts ra
 			               WHERE ra.queue=q.name AND ra.attempt_id=? AND ra.expires_at>?)
 			  FROM queues q
-			 WHERE q.name=?`,
-			func() []any {
-				found = false
-				activeCount = 0
-				attemptExists = 0
-				probeNow = e.now()
-				return []any{probeNow, probeNow, attemptID, probeNow, queue}
-			},
-			func(rows *sql.Rows) error {
-				if rows.Next() {
-					found = true
-					if serr := rows.Scan(&state, &expiresAt, &activeCount, &attemptExists); serr != nil {
-						return serr
-					}
-					hasAttempt = attemptExists != 0
-					return nil
+			 WHERE q.name=?`
+		sr, handled, perr := e.db.pipelineRead(ctx, func() libsqlcompat.PipelineStmt {
+			probeNow = e.now()
+			return libsqlcompat.PipelineStmt{
+				SQL:      probeAttemptSQL,
+				Args:     []any{probeNow, probeNow, remoteReceiveProbeLimit, attemptID, probeNow, queue},
+				WantRows: true,
+			}
+		})
+		if handled {
+			if perr != nil {
+				return 0, false, perr
+			}
+			if len(sr.Rows) > 0 && len(sr.Rows[0]) == 4 {
+				s, sOK := pipelineRowQueueName(sr.Rows[0][0])
+				exp, eOK := sr.Rows[0][1].(int64)
+				cnt, cOK := sr.Rows[0][2].(int64)
+				att, aOK := sr.Rows[0][3].(int64)
+				if !sOK || !eOK || !cOK || !aOK {
+					return 0, false, fmt.Errorf("mqlite: invalid remote attempt probe row")
 				}
-				return rows.Err()
-			})
+				found, state, expiresAt, activeCount, hasAttempt = true, s, exp, int(cnt), att != 0
+			}
+		} else {
+			var attemptExists int
+			err = e.db.queryFresh(ctx, probeAttemptSQL,
+				func() []any {
+					found = false
+					activeCount = 0
+					attemptExists = 0
+					probeNow = e.now()
+					return []any{probeNow, probeNow, remoteReceiveProbeLimit, attemptID, probeNow, queue}
+				},
+				func(rows *sql.Rows) error {
+					if rows.Next() {
+						found = true
+						if serr := rows.Scan(&state, &expiresAt, &activeCount, &attemptExists); serr != nil {
+							return serr
+						}
+						hasAttempt = attemptExists != 0
+						return nil
+					}
+					return rows.Err()
+				})
+		}
 	}
 	if err != nil {
 		return 0, false, err
@@ -420,57 +482,34 @@ func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue, attemptID st
 	return activeCount, hasAttempt, nil
 }
 
-// claimOneFastRemote executes the single fenced UPDATE ... RETURNING statement
-// via queryFreshWrite (1 HTTP RTT instead of BEGIN + UPDATE + COMMIT). A nil
-// message result without error indicates a race, empty/blocked head, or drifted
-// queue configuration and falls back to the transactional claimUpTo path.
-func (e *Engine) claimOneFastRemote(ctx context.Context, q queueRow) (*Message, error) {
-	epoch := e.observationEpoch()
-	var claimed *Message
-	var attemptToken string
-	query := firstClaimSQLFor(q.ordering, false, true)
-	err := e.db.queryFreshWrite(ctx, query, func() []any {
-		claimed = nil
-		attemptToken = randToken()
-		now := e.now()
-		return []any{
-			queueLockUntil(q, now), attemptToken,
-			q.name, now, q.lockDurationMs, string(q.ordering), q.expiresAtMs,
-			now, now,
-		}
-	}, func(rows *sql.Rows) error {
-		if !rows.Next() {
-			return rows.Err()
-		}
-		var (
-			m                                                          Message
-			groupID, messageID, correlationID, replyTo, subject, ctype sql.NullString
-			props                                                      sql.NullString
-		)
-		if err := rows.Scan(
-			&m.SeqNumber, &m.Body, &m.DeliveryCount, &groupID, &messageID,
-			&correlationID, &replyTo, &subject, &ctype, &props, &m.EnqueuedAtMs, &m.LockedUntilMs); err != nil {
-			return err
-		}
-		m.LockToken = attemptToken
-		m.GroupID = groupID.String
-		m.MessageID = messageID.String
-		m.CorrelationID = correlationID.String
-		m.ReplyTo = replyTo.String
-		m.Subject = subject.String
-		m.ContentType = ctype.String
-		m.Properties = parseProps(props)
-		claimed = &m
-		return rows.Err()
-	})
-	if err != nil || claimed == nil {
-		return nil, err
+func (e *Engine) fastReceiveClaimCount(q queueRow, max, activeCount int) (int, bool) {
+	wantK := max
+	if q.ordering == OrderStrictFIFO {
+		wantK = 1
 	}
-	e.recordMessage(q.name, "delivered", 1, epoch)
-	if claimed.DeliveryCount > 1 {
-		e.recordMessage(q.name, "redelivered", 1, epoch)
+	if activeCount > 0 && activeCount < wantK {
+		wantK = activeCount
 	}
-	return claimed, nil
+	if wantK <= 0 {
+		return 0, false
+	}
+	if wantK == 1 {
+		return 1, true
+	}
+	if wantK > maxFastBatchClaim {
+		return 0, false
+	}
+	// If the caller asked for more than maxFastBatchClaim AND the probe hit its
+	// saturation cap (activeCount >= remoteReceiveProbeLimit), keep the full
+	// transactional loop so large pre-loaded queues deliver up to max messages
+	// within maxResponseBytes.
+	if max > maxFastBatchClaim && activeCount >= remoteReceiveProbeLimit {
+		return 0, false
+	}
+	if wantK > e.maxFastBatchByBudget() {
+		return 0, false
+	}
+	return wantK, true
 }
 
 func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string, wokeFromNotify bool) ([]*Message, error) {
@@ -478,6 +517,16 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 		return e.claimRound(ctx, q, max, mode, attemptID)
 	}
 	if attemptID != "" {
+		if wokeFromNotify && mode == PeekLock && (max == 1 || q.ordering == OrderStrictFIFO) && utf8.ValidString(attemptID) {
+			msgs, handled, err := e.tryFastReceiveRemote(ctx, q, 1, attemptID)
+			if err != nil {
+				return nil, err
+			}
+			if handled && len(msgs) > 0 {
+				return msgs, nil
+			}
+			return e.claimRound(ctx, q, max, mode, attemptID)
+		}
 		if wokeFromNotify {
 			return e.claimRound(ctx, q, max, mode, attemptID)
 		}
@@ -488,15 +537,26 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 		if !hasAttempt && activeCount == 0 {
 			return nil, nil
 		}
+		if !hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
+			if wantK, ok := e.fastReceiveClaimCount(q, max, activeCount); ok {
+				msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, attemptID)
+				if err != nil {
+					return nil, err
+				}
+				if handled && len(msgs) > 0 {
+					return msgs, nil
+				}
+			}
+		}
 		return e.claimRound(ctx, q, max, mode, attemptID)
 	}
-	if wokeFromNotify && max == 1 && mode == PeekLock {
-		m, err := e.claimOneFastRemote(ctx, q)
+	if wokeFromNotify && (max == 1 || q.ordering == OrderStrictFIFO) && mode == PeekLock {
+		msgs, handled, err := e.tryFastReceiveRemote(ctx, q, 1, "")
 		if err != nil {
 			return nil, err
 		}
-		if m != nil {
-			return []*Message{m}, nil
+		if handled && len(msgs) > 0 {
+			return msgs, nil
 		}
 		// Another consumer may have won the notified message, or queue metadata
 		// drifted. Probe on the read pool before opening a write transaction.
@@ -513,13 +573,15 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 	if activeCount == 0 {
 		return nil, nil
 	}
-	if mode == PeekLock && (max == 1 || activeCount == 1) {
-		m, err := e.claimOneFastRemote(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		if m != nil {
-			return []*Message{m}, nil
+	if mode == PeekLock {
+		if wantK, ok := e.fastReceiveClaimCount(q, max, activeCount); ok {
+			msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, "")
+			if err != nil {
+				return nil, err
+			}
+			if handled && len(msgs) > 0 {
+				return msgs, nil
+			}
 		}
 	}
 	return e.claimUpTo(ctx, q, max, mode)

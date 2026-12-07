@@ -1118,3 +1118,12 @@ func (d *db) pipelineWriteWithPermit(ctx context.Context, permit *preAcquiredRem
 	}
 	return res, handled, err
 }
+
+func (d *db) pipelineRead(ctx context.Context, buildStmt func() libsqlcompat.PipelineStmt) (libsqlcompat.PipelineStepResult, bool, error) {
+	ctx, a := startStorage(ctx, "read")
+	res, handled, err := d.remotePipelineRead(ctx, buildStmt)
+	if handled || err != nil {
+		d.finishStorage(a, err)
+	}
+	return res, handled, err
+}

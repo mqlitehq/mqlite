@@ -18,21 +18,22 @@ import (
 // background maintenance, each with bounded bursts so no tier can starve.
 // Active SQL cannot be preempted.
 type remoteWriter struct {
-	mu           sync.Mutex
-	closed       bool
-	held         bool
-	urgentBurst  int
-	renewBurst   int
-	normalBurst  int
-	maxWaiters   int // 0 -> defaultMaxRemoteWriteWaiters
-	waiters      int // invariant: renew.Len() + urgent.Len() + normal.Len() + background.Len()
-	normal       list.List
-	urgent       list.List
-	renew        list.List
-	background   list.List
-	renewGroups  int // bounded short-lived owners of pending coalesced renewals
-	sendGroups   int // bounded short-lived owners of pending pipelined fast sends
-	settleGroups int // bounded short-lived owners of pending pipelined urgent settlements
+	mu            sync.Mutex
+	closed        bool
+	held          bool
+	urgentBurst   int
+	renewBurst    int
+	normalBurst   int
+	maxWaiters    int // 0 -> defaultMaxRemoteWriteWaiters
+	waiters       int // invariant: renew.Len() + urgent.Len() + normal.Len() + background.Len()
+	normal        list.List
+	urgent        list.List
+	renew         list.List
+	background    list.List
+	renewGroups   int // bounded short-lived owners of pending coalesced renewals
+	sendGroups    int // bounded short-lived owners of pending pipelined fast sends
+	settleGroups  int // bounded short-lived owners of pending pipelined urgent settlements
+	receiveGroups int // bounded short-lived owners of pending pipelined receives
 }
 
 const (
@@ -49,6 +50,7 @@ type remoteWriteWaiter struct {
 	renewal *renewalGroup // nil for ordinary caller-owned attempts
 	send    *sendGroup    // nil for non-pipelined writes
 	settle  *settleGroup  // nil for non-pipelined settlements
+	receive *receiveGroup // nil for non-pipelined receives
 }
 
 type leaseWritePriorityKey struct{}
@@ -457,6 +459,78 @@ func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcqui
 		return libsqlcompat.PipelineStepResult{}, false, nil
 	}
 	return out, true, err
+}
+
+// remotePipelineRead runs one read-only statement via ExecuteIndependentPipeline
+// on the remote read pool (zero writer admission) with an inline stream close,
+// avoiding a second detached close POST per read probe.
+func (d *db) remotePipelineRead(ctx context.Context, buildStmt func() libsqlcompat.PipelineStmt) (libsqlcompat.PipelineStepResult, bool, error) {
+	if !d.isRemoteHTTP() {
+		return libsqlcompat.PipelineStepResult{}, false, nil
+	}
+	if !d.enter() {
+		return libsqlcompat.PipelineStepResult{}, true, ErrClosed
+	}
+	defer d.inFlight.Done()
+
+	var err error
+	for i := 0; i < d.attempts(); i++ {
+		if err = d.beforeRemoteAttempt(ctx, i); err != nil {
+			return libsqlcompat.PipelineStepResult{}, true, err
+		}
+		conn, cerr := d.sql.Conn(ctx)
+		if cerr != nil {
+			if ctxErr := checkCtx(ctx); ctxErr != nil {
+				return libsqlcompat.PipelineStepResult{}, true, ctxErr
+			}
+			if d.retryable(cerr) {
+				err = cerr
+				continue
+			}
+			return libsqlcompat.PipelineStepResult{}, true, cerr
+		}
+		stmt := buildStmt()
+		if ctxErr := checkCtx(ctx); ctxErr != nil {
+			_ = conn.Close()
+			return libsqlcompat.PipelineStepResult{}, true, ctxErr
+		}
+		var stepResults []libsqlcompat.PipelineStepResult
+		rawErr := conn.Raw(func(driverConn any) error {
+			exec, ok := driverConn.(libsqlcompat.PipelineExecutor)
+			if !ok {
+				return errSendPipelineUnsupported
+			}
+			var execErr error
+			stepResults, execErr = exec.ExecuteIndependentPipeline(ctx, []libsqlcompat.PipelineStmt{stmt})
+			return execErr
+		})
+		_ = conn.Close()
+		if errors.Is(rawErr, errSendPipelineUnsupported) {
+			return libsqlcompat.PipelineStepResult{}, false, nil
+		}
+		if rawErr != nil {
+			if ctxErr := checkCtx(ctx); ctxErr != nil {
+				return libsqlcompat.PipelineStepResult{}, true, ctxErr
+			}
+			if d.retryable(rawErr) {
+				err = rawErr
+				continue
+			}
+			return libsqlcompat.PipelineStepResult{}, true, rawErr
+		}
+		if len(stepResults) != 1 {
+			return libsqlcompat.PipelineStepResult{}, true, fmt.Errorf("mqlite: read pipeline returned %d results for 1 statement", len(stepResults))
+		}
+		if stepResults[0].Err != nil {
+			if d.retryable(stepResults[0].Err) {
+				err = stepResults[0].Err
+				continue
+			}
+			return libsqlcompat.PipelineStepResult{}, true, stepResults[0].Err
+		}
+		return stepResults[0], true, nil
+	}
+	return libsqlcompat.PipelineStepResult{}, true, wrapExhaustedBusy(err)
 }
 
 // The caller has already registered the operation's Close owner. Every retry
