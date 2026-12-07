@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mqlitehq/mqlite/internal/libsqlcompat"
 )
 
 // CollectionStatus describes availability, not a healthy zero on collection failure.
@@ -1106,4 +1108,13 @@ func (d *db) queryFreshWriteWithPermit(ctx context.Context, permit *preAcquiredR
 	err := d.remoteReturningWriteWithPermit(ctx, permit, q, args, scan)
 	d.finishStorage(a, err)
 	return err
+}
+
+func (d *db) pipelineWriteWithPermit(ctx context.Context, permit *preAcquiredRemoteWrite, buildStmt func() (libsqlcompat.PipelineStmt, bool)) (libsqlcompat.PipelineStepResult, bool, error) {
+	ctx, a := startStorage(ctx, "write")
+	res, handled, err := d.remotePipelineWriteWithPermit(ctx, permit, buildStmt)
+	if handled || err != nil {
+		d.finishStorage(a, err)
+	}
+	return res, handled, err
 }

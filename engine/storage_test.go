@@ -7377,13 +7377,12 @@ func TestRemoteRenewCoalescingAndWriterEdgeCases(t *testing.T) {
 
 	// Pre-canceled coalesceRenewals returns ctx.Err(), handled=false.
 	qRow := queueRow{name: "rc1", lockDurationMs: 30_000}
-	if _, err, handled := e.coalesceRenewals(canceledCtx, "rc1", qRow, []SettleItem{tokens["rc1"]}); handled || !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled coalesceRenewals handled=%v err=%v", handled, err)
+	if _, permit, handled, err := e.coalesceRenewals(canceledCtx, "rc1", qRow, []SettleItem{tokens["rc1"]}); handled || permit != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled coalesceRenewals handled=%v permit=%v err=%v", handled, permit, err)
 	}
 
-	// Hold the writer permit so 3 distinct queues queue concurrently:
-	// rc1 and rc2 form the 2 pending renewal groups; rc3 exceeds maxPendingRenewalGroups
-	// and falls back cleanly; canceling rc1's caller cancels its abandoned group.
+	// Hold the writer permit so 3 distinct queues join one cross-queue renewalGroup:
+	// canceling rc1 prunes only rc1 while rc2 and rc3 pipeline together in 1 HTTP POST.
 	holding := make(chan struct{})
 	release := make(chan struct{})
 	holderDone := make(chan error, 1)
@@ -7414,21 +7413,6 @@ func TestRemoteRenewCoalescingAndWriterEdgeCases(t *testing.T) {
 		}
 		rc2Err <- err
 	}()
-	// Wait until 2 renewal groups exist, then launch rc3 to hit maxPendingRenewalGroups fallback.
-	deadline = time.Now().Add(2 * time.Second)
-	for {
-		e.db.writer.mu.Lock()
-		groups := e.db.writer.renewGroups
-		e.db.writer.mu.Unlock()
-		if groups == maxPendingRenewalGroups {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(release)
-			t.Fatalf("expected %d pending renewal groups, got %d", maxPendingRenewalGroups, groups)
-		}
-		time.Sleep(time.Millisecond)
-	}
 	go func() {
 		res, err := e.RenewBatch(ctx, "rc3", []SettleItem{tokens["rc3"]})
 		if err == nil && (len(res) != 1 || !res[0].Ok) {
@@ -7436,17 +7420,22 @@ func TestRemoteRenewCoalescingAndWriterEdgeCases(t *testing.T) {
 		}
 		rc3Err <- err
 	}()
+	// Wait until all 3 distinct queues joined the single cross-queue renewalGroup.
 	deadline = time.Now().Add(2 * time.Second)
 	for {
 		e.db.writer.mu.Lock()
-		waiters := e.db.writer.waiters
+		groups := e.db.writer.renewGroups
+		var members int
+		if tail := e.db.writer.renew.Back(); tail != nil && tail.Value.(*remoteWriteWaiter).renewal != nil {
+			members = len(tail.Value.(*remoteWriteWaiter).renewal.members)
+		}
 		e.db.writer.mu.Unlock()
-		if waiters >= 3 {
+		if groups == 1 && members == 3 {
 			break
 		}
 		if time.Now().After(deadline) {
 			close(release)
-			t.Fatalf("expected >=3 waiters, got %d", waiters)
+			t.Fatalf("expected 1 cross-queue renewalGroup with 3 members, got groups=%d members=%d", groups, members)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -7455,6 +7444,7 @@ func TestRemoteRenewCoalescingAndWriterEdgeCases(t *testing.T) {
 		close(release)
 		t.Fatalf("canceled queued RenewBatch err=%v, want context.Canceled", err)
 	}
+	beforeRenew := f.snapshot()
 	close(release)
 	if err := <-holderDone; err != nil {
 		t.Fatalf("holder failed: %v", err)
@@ -7463,15 +7453,20 @@ func TestRemoteRenewCoalescingAndWriterEdgeCases(t *testing.T) {
 		t.Fatalf("rc2 RenewBatch failed: %v", err)
 	}
 	if err := <-rc3Err; err != nil {
-		t.Fatalf("rc3 fallback RenewBatch failed: %v", err)
+		t.Fatalf("rc3 pipelined RenewBatch failed: %v", err)
+	}
+	// Holder COMMIT + 1 pipelined POST for rc2+rc3 (<= 2 HTTP requests after release).
+	afterRenew := f.snapshot()
+	if delta := afterRenew.Requests - beforeRenew.Requests; delta > 2 {
+		t.Fatalf("cross-queue rc2+rc3 renewals used %d HTTP requests after release, want <= 2", delta)
 	}
 
 	// Closing DB guard in coalesceRenewals returns handled=false cleanly.
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err, handled := e.coalesceRenewals(ctx, "rc1", qRow, []SettleItem{tokens["rc1"]}); handled || err != nil {
-		t.Fatalf("closing coalesceRenewals handled=%v err=%v", handled, err)
+	if _, permit, handled, err := e.coalesceRenewals(ctx, "rc1", qRow, []SettleItem{tokens["rc1"]}); handled || permit != nil || err != nil {
+		t.Fatalf("closing coalesceRenewals handled=%v permit=%v err=%v", handled, permit, err)
 	}
 }
 
@@ -9564,5 +9559,633 @@ func TestRemoteSendCoalescingAndFastPathEdgeCases(t *testing.T) {
 	}
 	if _, _, outcome, _, err := e.coalesceFastSend(ctx, &sendOneFastPlan{targetQueue: "pipe-q"}); outcome != sendCoalesceSkipped || err != nil {
 		t.Fatalf("closed coalesceFastSend outcome=%v err=%v", outcome, err)
+	}
+}
+
+// TestRemoteSettleAndRenewPipelineSublinearScaling enforces sublinear HTTP
+// request scaling for concurrent cross-queue RenewBatch, CompleteBatch, and
+// mixed single-item settlements (Complete, Abandon, Reject, Defer, Renew).
+func TestRemoteSettleAndRenewPipelineSublinearScaling(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, false) // background maintenance enabled
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const numQueues = 12
+	queues := make([]string, numQueues)
+	batches := make([][]SettleItem, numQueues)
+	for i := 0; i < numQueues; i++ {
+		q := fmt.Sprintf("sp-q%02d", i)
+		queues[i] = q
+		if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 30_000, MaxDeliveryCount: 5}); err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < 4; j++ {
+			if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte(fmt.Sprintf("%s-%d", q, j))}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		msgs, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 4})
+		if err != nil || len(msgs) != 4 {
+			t.Fatalf("receive %s: len=%d err=%v", q, len(msgs), err)
+		}
+		items := make([]SettleItem, len(msgs))
+		for j, m := range msgs {
+			items[j] = SettleItem{SeqNumber: m.SeqNumber, LockToken: m.LockToken}
+		}
+		batches[i] = items
+	}
+
+	// Enable realistic WAN RTT AFTER setup so concurrent waves coalesce cleanly
+	// (matching TestRemoteSendConcurrencySublinearScaling: 80ms RTT, <= 8 HTTP
+	// requests including up to 4 periodic 1s background-maintenance probes, well
+	// below the 12-60 serial RTT floor).
+	const maxPipelineReqs = 8
+	f.delay.Store(int64(80 * time.Millisecond))
+
+	// 1. Concurrent cross-queue RenewBatch across all 12 queues (48 items total).
+	before := f.snapshot()
+	var wg sync.WaitGroup
+	errs := make(chan error, numQueues)
+	for i := 0; i < numQueues; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := e.RenewBatch(ctx, queues[i], batches[i])
+			if err != nil {
+				errs <- fmt.Errorf("RenewBatch %s: %w", queues[i], err)
+				return
+			}
+			for _, r := range res {
+				if !r.Ok || r.LockedUntilMs <= 0 {
+					errs <- fmt.Errorf("RenewBatch %s item %+v not ok", queues[i], r)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	after := f.snapshot()
+	if after.Busy != before.Busy || after.Rollbacks != before.Rollbacks {
+		t.Fatalf("cross-queue RenewBatch saw busy=%d rollbacks=%d", after.Busy-before.Busy, after.Rollbacks-before.Rollbacks)
+	}
+	if reqs := after.Requests - before.Requests; reqs > maxPipelineReqs {
+		t.Fatalf("12-queue concurrent RenewBatch used %d HTTP requests, want <= %d (sublinear)", reqs, maxPipelineReqs)
+	}
+
+	// 2. Concurrent cross-queue CompleteBatch across all 12 queues (48 items total).
+	before = f.snapshot()
+	errs = make(chan error, numQueues)
+	for i := 0; i < numQueues; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := e.CompleteBatch(ctx, queues[i], batches[i])
+			if err != nil {
+				errs <- fmt.Errorf("CompleteBatch %s: %w", queues[i], err)
+				return
+			}
+			for _, r := range res {
+				if !r.Ok {
+					errs <- fmt.Errorf("CompleteBatch %s item %+v not ok", queues[i], r)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	after = f.snapshot()
+	if after.Busy != before.Busy || after.Rollbacks != before.Rollbacks {
+		t.Fatalf("cross-queue CompleteBatch saw busy=%d rollbacks=%d", after.Busy-before.Busy, after.Rollbacks-before.Rollbacks)
+	}
+	// 12 concurrent CompleteBatch calls previously cost 60 RTTs (5 per queue).
+	if reqs := after.Requests - before.Requests; reqs > maxPipelineReqs {
+		t.Fatalf("12-queue concurrent CompleteBatch used %d HTTP requests, want <= %d (sublinear)", reqs, maxPipelineReqs)
+	}
+	for _, q := range queues {
+		st, err := e.Stats(ctx, q)
+		if err != nil || st.Total != 0 {
+			t.Fatalf("%s not drained after CompleteBatch: stats=%+v err=%v", q, st, err)
+		}
+	}
+
+	// 3. Concurrent mixed single-item settlements (Complete, Abandon immediate/delayed, Reject, Defer)
+	// across 12 queues coalesce in one urgent pipeline.
+	f.delay.Store(0)
+	singleMsgs := make([]*Message, numQueues)
+	for i, q := range queues {
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte("mix")}); err != nil {
+			t.Fatal(err)
+		}
+		msgs, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 1})
+		if err != nil || len(msgs) != 1 {
+			t.Fatalf("receive mix %s: len=%d err=%v", q, len(msgs), err)
+		}
+		singleMsgs[i] = msgs[0]
+	}
+	f.delay.Store(int64(80 * time.Millisecond))
+
+	before = f.snapshot()
+	errs = make(chan error, numQueues)
+	for i := 0; i < numQueues; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			q := queues[i]
+			m := singleMsgs[i]
+			var err error
+			switch i % 4 {
+			case 0:
+				err = e.Complete(ctx, q, m.SeqNumber, m.LockToken)
+			case 1:
+				delay := int64(0)
+				if i >= 4 {
+					delay = 60_000
+				}
+				err = e.Abandon(ctx, q, m.SeqNumber, m.LockToken, delay)
+			case 2:
+				err = e.Reject(ctx, q, m.SeqNumber, m.LockToken, "bad-payload", "schema mismatch")
+			case 3:
+				err = e.Defer(ctx, q, m.SeqNumber, m.LockToken)
+			}
+			if err != nil {
+				errs <- fmt.Errorf("mixed settle %s (%d): %w", q, i%4, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	after = f.snapshot()
+	if reqs := after.Requests - before.Requests; reqs > maxPipelineReqs {
+		t.Fatalf("12-queue mixed single settlements used %d HTTP requests, want <= %d", reqs, maxPipelineReqs)
+	}
+	// Verify exact state transition for every verb.
+	f.delay.Store(0)
+	for i, q := range queues {
+		st, err := e.Stats(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch i % 4 {
+		case 0:
+			if st.Total != 0 {
+				t.Fatalf("Complete %s stats=%+v, want empty", q, st)
+			}
+		case 1:
+			if i < 4 && st.Active != 1 {
+				t.Fatalf("Abandon(0) %s stats=%+v, want Active=1", q, st)
+			}
+			if i >= 4 && st.Scheduled != 1 {
+				t.Fatalf("Abandon(delay) %s stats=%+v, want Scheduled=1", q, st)
+			}
+		case 2:
+			if st.DeadLettered != 1 {
+				t.Fatalf("Reject %s stats=%+v, want DeadLettered=1", q, st)
+			}
+		case 3:
+			if st.Deferred != 1 {
+				t.Fatalf("Defer %s stats=%+v, want Deferred=1", q, st)
+			}
+		}
+	}
+}
+
+func TestRemoteSettlePipelineIsolationReplayAndEdgeCases(t *testing.T) {
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := e.CreateQueue(ctx, "iso", QueueConfig{LockDurationMs: 30_000, MaxDeliveryCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := e.SendOne(ctx, "iso", OutMessage{Body: []byte(fmt.Sprintf("m%d", i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs, err := e.Receive(ctx, "iso", ReceiveOptions{MaxMessages: 6})
+	if err != nil || len(msgs) != 6 {
+		t.Fatalf("receive iso: len=%d err=%v", len(msgs), err)
+	}
+
+	// Pre-complete msg[0] so we can test 1-RTT idempotent replay inside a pipelined group.
+	if err := e.Complete(ctx, "iso", msgs[0].SeqNumber, msgs[0].LockToken); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-abandon msg[1] (MaxDeliveryCount=1 -> dead_lettered) and verify replay + different-delay ErrLockLost.
+	if err := e.Abandon(ctx, "iso", msgs[1].SeqNumber, msgs[1].LockToken, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Abandon(ctx, "iso", msgs[1].SeqNumber, msgs[1].LockToken, 0); err != nil {
+		t.Fatalf("idempotent Abandon replay err=%v, want nil", err)
+	}
+	if err := e.Abandon(ctx, "iso", msgs[1].SeqNumber, msgs[1].LockToken, 5_000); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("Abandon with different delay err=%v, want ErrLockLost", err)
+	}
+	// Overflowing Abandon delay falls back cleanly to MQLITE-154 ErrInvalidArgument without losing lock.
+	if err := e.Abandon(ctx, "iso", msgs[2].SeqNumber, msgs[2].LockToken, (1<<63)-1); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("overflow Abandon err=%v, want ErrInvalidArgument", err)
+	}
+
+	// Hold writer permit and queue 5 concurrent settlements into one settleGroup:
+	// - Replay of msg[0] Complete -> nil
+	// - Wrong token on msg[2] Complete -> ErrLockLost (must NOT roll back siblings!)
+	// - Valid CompleteBatch on [msg[2], msg[0] (replayed), bogus, duplicate msg[2]] -> [true, true, false, true]
+	// - Valid Reject on msg[3] -> nil
+	// - Canceled caller on msg[4] -> context.Canceled (zero SQL, msg[4] remains locked!)
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("iso", OutMessage{Body: []byte("hold")}); err != nil {
+				return err
+			}
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+
+	replayErr := make(chan error, 1)
+	wrongErr := make(chan error, 1)
+	batchResCh := make(chan []SettleResult, 1)
+	batchErr := make(chan error, 1)
+	rejectErr := make(chan error, 1)
+	cancelCtx, cancelOne := context.WithCancel(ctx)
+	cancelErr := make(chan error, 1)
+
+	go func() { replayErr <- e.Complete(ctx, "iso", msgs[0].SeqNumber, msgs[0].LockToken) }()
+	go func() { wrongErr <- e.Complete(ctx, "iso", msgs[2].SeqNumber, "wrong-token") }()
+	go func() {
+		res, err := e.CompleteBatch(ctx, "iso", []SettleItem{
+			{SeqNumber: msgs[2].SeqNumber, LockToken: msgs[2].LockToken},
+			{SeqNumber: msgs[0].SeqNumber, LockToken: msgs[0].LockToken},
+			{SeqNumber: msgs[5].SeqNumber, LockToken: "bogus"},
+			{SeqNumber: msgs[2].SeqNumber, LockToken: msgs[2].LockToken},
+		})
+		batchResCh <- res
+		batchErr <- err
+	}()
+	go func() { rejectErr <- e.Reject(ctx, "iso", msgs[3].SeqNumber, msgs[3].LockToken, "", "default reason") }()
+	go func() { cancelErr <- e.Defer(cancelCtx, "iso", msgs[4].SeqNumber, msgs[4].LockToken) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		groups := e.db.writer.settleGroups
+		var members int
+		if tail := e.db.writer.urgent.Back(); tail != nil && tail.Value.(*remoteWriteWaiter).settle != nil {
+			members = len(tail.Value.(*remoteWriteWaiter).settle.members)
+		}
+		e.db.writer.mu.Unlock()
+		if groups == 1 && members == 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("expected 1 settleGroup with 5 members, got groups=%d members=%d", groups, members)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelOne()
+	if err := <-cancelErr; !errors.Is(err, context.Canceled) {
+		close(release)
+		t.Fatalf("canceled queued Defer err=%v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-replayErr; err != nil {
+		t.Fatalf("pipelined Complete replay err=%v, want nil", err)
+	}
+	if err := <-wrongErr; !errors.Is(err, ErrLockLost) {
+		t.Fatalf("pipelined wrong-token Complete err=%v, want ErrLockLost", err)
+	}
+	if err := <-batchErr; err != nil {
+		t.Fatalf("pipelined CompleteBatch err=%v", err)
+	}
+	gotBatch := <-batchResCh
+	wantOK := []bool{true, true, false, true}
+	if len(gotBatch) != len(wantOK) {
+		t.Fatalf("CompleteBatch len=%d, want %d", len(gotBatch), len(wantOK))
+	}
+	for i, w := range wantOK {
+		if gotBatch[i].Ok != w {
+			t.Fatalf("CompleteBatch[%d]=%+v, want Ok=%v", i, gotBatch[i], w)
+		}
+	}
+	if err := <-rejectErr; err != nil {
+		t.Fatalf("pipelined Reject err=%v", err)
+	}
+	// msg[4] must still be locked because its queued Defer was canceled before SQL.
+	if err := e.Complete(ctx, "iso", msgs[4].SeqNumber, msgs[4].LockToken); err != nil {
+		t.Fatalf("msg[4] should remain locked after pre-dispatch cancel: %v", err)
+	}
+	// Concurrent single-item Renew across the remaining locked msg[5] succeeds cleanly,
+	// and wrong-token Renew returns ErrLockLost.
+	if err := e.Renew(ctx, "iso", msgs[5].SeqNumber, "wrong-token"); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("wrong-token Renew err=%v, want ErrLockLost", err)
+	}
+	if err := e.Renew(ctx, "iso", msgs[5].SeqNumber, msgs[5].LockToken); err != nil {
+		t.Fatalf("single-item Renew err=%v", err)
+	}
+
+	// Verify real SQLITE_BUSY recovery on idle 1-RTT settle via a brief external writer lock.
+	extConn, err := f.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		extConn.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(70 * time.Millisecond)
+		_, _ = extConn.ExecContext(context.Background(), "ROLLBACK")
+		_ = extConn.Close()
+	}()
+	if err := e.Complete(ctx, "iso", msgs[5].SeqNumber, msgs[5].LockToken); err != nil {
+		t.Fatalf("Complete after transient SQLITE_BUSY err=%v", err)
+	}
+
+	// Verify all-canceled settleGroup prunes cleanly with zero SQL and zero leak,
+	// and pre-canceled coalesceFastSettle returns ctx.Err().
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, outcome, permit, err := e.coalesceFastSettle(canceledCtx, &settleFastPlan{kind: settleOpComplete, queue: "iso", seq: 1, token: "t"}); outcome != settleCoalesceSkipped || permit != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled coalesceFastSettle outcome=%v permit=%v err=%v", outcome, permit, err)
+	}
+	hold2 := make(chan struct{})
+	rel2 := make(chan struct{})
+	hold2Done := make(chan error, 1)
+	go func() {
+		hold2Done <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("iso", OutMessage{Body: []byte("hold2")}); err != nil {
+				return err
+			}
+			close(hold2)
+			<-rel2
+			return nil
+		})
+	}()
+	<-hold2
+	allCancelCtx, cancelAll := context.WithCancel(ctx)
+	allCancelErr := make(chan error, 1)
+	go func() { allCancelErr <- e.Complete(allCancelCtx, "iso", msgs[0].SeqNumber, msgs[0].LockToken) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := e.db.writer.settleGroups
+		e.db.writer.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(rel2)
+			t.Fatal("expected 1 pending settleGroup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelAll()
+	if err := <-allCancelErr; !errors.Is(err, context.Canceled) {
+		close(rel2)
+		t.Fatalf("all-canceled settleGroup err=%v, want context.Canceled", err)
+	}
+	close(rel2)
+	if err := <-hold2Done; err != nil {
+		t.Fatal(err)
+	}
+
+	// Unit coverage for settleMergeSize & applyFastSettleResult error/shape guards.
+	if _, ok := settleMergeSize(nil); ok {
+		t.Fatal("settleMergeSize(nil) should be false")
+	}
+	if _, ok := settleMergeSize(&settleFastPlan{queue: "q", token: "bad-\xff"}); ok {
+		t.Fatal("invalid UTF-8 token should not be merge-eligible")
+	}
+	if _, ok := settleMergeSize(&settleFastPlan{kind: settleOpCompleteBatch, queue: "q", rows: []SettleItem{{SeqNumber: 1, LockToken: "bad-\xff"}}}); ok {
+		t.Fatal("invalid UTF-8 batch token should not be merge-eligible")
+	}
+	if _, ok := settleMergeSize(&settleFastPlan{queue: strings.Repeat("q", maxSettlePipelineBytes)}); ok {
+		t.Fatal("oversized queue should not be merge-eligible")
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpComplete}, libsqlcompat.PipelineStepResult{BatchRows: make([][][]any, 3)}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("short BatchRows err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpComplete, seq: 9}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(8)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("mismatched Complete seq err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpCompleteBatch}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, {{int64(1)}}, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("narrow CompleteBatch delete row err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpCompleteBatch}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(1)}}, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("narrow CompleteBatch receipt row err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpAbandon}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(1)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("bad Abandon state type err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpReject, seq: 5}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(4)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("mismatched Reject seq err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpDefer, seq: 5}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(4)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("mismatched Defer seq err=%v, want ErrOutcomeUnknown", err)
+	}
+
+	// Contended multi-queue renewalGroup & settleGroup retry cleanly across a
+	// brief external SQLITE_BUSY lock, and propagate transport failure as unknown
+	// outcome without leaking writer permits.
+	for _, q := range []string{"iso-r1", "iso-r2"} {
+		if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 30_000}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, q, OutMessage{Body: []byte("busy-retry")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r1, err := e.Receive(ctx, "iso-r1", ReceiveOptions{MaxMessages: 1})
+	if err != nil || len(r1) != 1 {
+		t.Fatalf("recv iso-r1: len=%d err=%v", len(r1), err)
+	}
+	r2, err := e.Receive(ctx, "iso-r2", ReceiveOptions{MaxMessages: 1})
+	if err != nil || len(r2) != 1 {
+		t.Fatalf("recv iso-r2: len=%d err=%v", len(r2), err)
+	}
+	holdBusy := make(chan struct{})
+	relBusy := make(chan struct{})
+	holdBusyDone := make(chan error, 1)
+	go func() {
+		holdBusyDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("iso", OutMessage{Body: []byte("hold-busy")}); err != nil {
+				return err
+			}
+			close(holdBusy)
+			<-relBusy
+			return nil
+		})
+	}()
+	<-holdBusy
+	rErrs := make(chan error, 2)
+	go func() { rErrs <- e.Renew(ctx, "iso-r1", r1[0].SeqNumber, r1[0].LockToken) }()
+	go func() { rErrs <- e.Renew(ctx, "iso-r2", r2[0].SeqNumber, r2[0].LockToken) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := e.db.writer.renewGroups
+		e.db.writer.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(relBusy)
+			t.Fatal("expected pending renewalGroup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(15 * time.Millisecond) // let both queues join the single renewalGroup
+	close(relBusy)
+	if err := <-holdBusyDone; err != nil {
+		t.Fatal(err)
+	}
+	// Take an external lock briefly while a contended settleGroup awaits the writer.
+	for i := 0; i < 2; i++ {
+		if err := <-rErrs; err != nil {
+			t.Fatalf("contended multi-queue Renew err=%v", err)
+		}
+	}
+	holdS := make(chan struct{})
+	relS := make(chan struct{})
+	holdSDone := make(chan error, 1)
+	go func() {
+		holdSDone <- e.Tx(ctx, func(tx *EngineTx) error {
+			if _, err := tx.SendOne("iso", OutMessage{Body: []byte("hold-settle")}); err != nil {
+				return err
+			}
+			close(holdS)
+			<-relS
+			return nil
+		})
+	}()
+	<-holdS
+	sErrs := make(chan error, 2)
+	go func() { sErrs <- e.Complete(ctx, "iso-r1", r1[0].SeqNumber, r1[0].LockToken) }()
+	go func() { sErrs <- e.Complete(ctx, "iso-r2", r2[0].SeqNumber, r2[0].LockToken) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		e.db.writer.mu.Lock()
+		n := e.db.writer.settleGroups
+		e.db.writer.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(relS)
+			t.Fatal("expected pending settleGroup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(15 * time.Millisecond)
+	close(relS)
+	if err := <-holdSDone; err != nil {
+		t.Fatal(err)
+	}
+	// Hold a brief external SQLITE_BUSY right around dispatch via a separate sub-test
+	// that closes the HTTP endpoint mid-wait to verify transport failure handling.
+	for i := 0; i < 2; i++ {
+		if err := <-sErrs; err != nil {
+			t.Fatalf("contended multi-queue Complete err=%v", err)
+		}
+	}
+	// Transport drop on contended settleGroup and multi-queue renewalGroup fails closed.
+	t.Run("pipeline_transport_drop", func(t *testing.T) {
+		fDrop := newSQLiteHranaFixture(t)
+		eDrop := fDrop.openEngine(t, true)
+		for _, q := range []string{"drop-a", "drop-b"} {
+			if err := eDrop.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 30_000}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eDrop.SendOne(ctx, q, OutMessage{Body: []byte("d")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		da, err := eDrop.Receive(ctx, "drop-a", ReceiveOptions{MaxMessages: 1})
+		if err != nil || len(da) != 1 {
+			t.Fatal(err)
+		}
+		dbm, err := eDrop.Receive(ctx, "drop-b", ReceiveOptions{MaxMessages: 1})
+		if err != nil || len(dbm) != 1 {
+			t.Fatal(err)
+		}
+		h := make(chan struct{})
+		rel := make(chan struct{})
+		hd := make(chan error, 1)
+		go func() {
+			hd <- eDrop.Tx(ctx, func(tx *EngineTx) error {
+				if _, err := tx.SendOne("drop-a", OutMessage{Body: []byte("h")}); err != nil {
+					return err
+				}
+				close(h)
+				<-rel
+				return nil
+			})
+		}()
+		<-h
+		settleCh := make(chan error, 1)
+		renewCh := make(chan error, 2)
+		go func() { settleCh <- eDrop.Complete(ctx, "drop-a", da[0].SeqNumber, da[0].LockToken) }()
+		go func() { renewCh <- eDrop.Renew(ctx, "drop-a", da[0].SeqNumber, da[0].LockToken) }()
+		go func() { renewCh <- eDrop.Renew(ctx, "drop-b", dbm[0].SeqNumber, dbm[0].LockToken) }()
+		dl := time.Now().Add(2 * time.Second)
+		for {
+			eDrop.db.writer.mu.Lock()
+			sg := eDrop.db.writer.settleGroups
+			rg := eDrop.db.writer.renewGroups
+			eDrop.db.writer.mu.Unlock()
+			if sg == 1 && rg == 1 {
+				break
+			}
+			if time.Now().After(dl) {
+				close(rel)
+				t.Fatalf("expected settle+renew groups, got sg=%d rg=%d", sg, rg)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(15 * time.Millisecond)
+		fDrop.server.Close()
+		close(rel)
+		<-hd
+		if err := <-settleCh; err == nil {
+			t.Fatal("expected error after transport close on settleGroup")
+		}
+		for i := 0; i < 2; i++ {
+			if err := <-renewCh; err == nil {
+				t.Fatal("expected error after transport close on renewalGroup")
+			}
+		}
+	})
+
+	// Closing DB guard in coalesceFastSettle returns skipped cleanly.
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, permit, err := e.coalesceFastSettle(ctx, &settleFastPlan{kind: settleOpComplete, queue: "iso", seq: 1, token: "t"}); outcome != settleCoalesceSkipped || permit != nil || err != nil {
+		t.Fatalf("closed coalesceFastSettle outcome=%v permit=%v err=%v", outcome, permit, err)
 	}
 }
