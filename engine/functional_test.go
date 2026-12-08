@@ -4046,3 +4046,158 @@ func TestDLQRetentionUnderCapLogsNoError(t *testing.T) {
 		})
 	}
 }
+
+func waitForQueueWaiter(t *testing.T, e *Engine, queue string) {
+	t.Helper()
+	dl := time.Now().Add(2 * time.Second)
+	for {
+		e.note.mu.Lock()
+		waiting := e.note.chans[queue] != nil
+		e.note.mu.Unlock()
+		if waiting {
+			return
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for Receive waiter to park on %q", queue)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Removing a head-of-line blocker (Complete, CompleteBatch, Reject, or Cancel
+// of a scheduled head) on an ordered queue or grouped standard queue must wake
+// parked long-polling receivers immediately instead of stalling for WaitMs.
+func TestOrderedQueueSettlementWakesLongPoll(t *testing.T) {
+	ctx := context.Background()
+	modes := []struct {
+		name     string
+		ordering OrderingMode
+		groupID  string
+	}{
+		{"group_fifo", OrderGroupFIFO, "grp-a"},
+		{"strict_fifo", OrderStrictFIFO, ""},
+		{"standard_grouped", OrderStandard, "grp-a"},
+	}
+	verbs := []string{"complete", "complete_batch", "reject", "cancel"}
+
+	for _, mode := range modes {
+		for _, verb := range verbs {
+			t.Run(mode.name+"/"+verb, func(t *testing.T) {
+				e, _ := testEngine(t)
+				mustQueue(t, e, "q", QueueConfig{
+					LockDurationMs: 30_000,
+					Ordering:       mode.ordering,
+				})
+
+				var headSeq int64
+				var headMsg *Message
+				var err error
+				if verb == "cancel" {
+					headSeq, err = e.Schedule(ctx, "q", OutMessage{Body: []byte("head"), GroupID: mode.groupID}, e.now()+60_000)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					headSeq, err = e.SendOne(ctx, "q", OutMessage{Body: []byte("head"), GroupID: mode.groupID})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				tailSeq, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("tail"), GroupID: mode.groupID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if verb != "cancel" {
+					got, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1})
+					if err != nil || len(got) != 1 || got[0].SeqNumber != headSeq {
+						t.Fatalf("claim head: msgs=%v err=%v", got, err)
+					}
+					headMsg = got[0]
+				}
+
+				type recvResult struct {
+					msgs []*Message
+					err  error
+					dur  time.Duration
+				}
+				ch := make(chan recvResult, 1)
+				go func() {
+					t0 := time.Now()
+					msgs, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, WaitMs: 5000})
+					ch <- recvResult{msgs: msgs, err: err, dur: time.Since(t0)}
+				}()
+				waitForQueueWaiter(t, e, "q")
+
+				switch verb {
+				case "complete":
+					err = e.Complete(ctx, "q", headMsg.SeqNumber, headMsg.LockToken)
+				case "complete_batch":
+					res, berr := e.CompleteBatch(ctx, "q", []SettleItem{{SeqNumber: headMsg.SeqNumber, LockToken: headMsg.LockToken}})
+					if berr != nil || len(res) != 1 || !res[0].Ok {
+						t.Fatalf("CompleteBatch res=%+v err=%v", res, berr)
+					}
+				case "reject":
+					err = e.Reject(ctx, "q", headMsg.SeqNumber, headMsg.LockToken, "poison", "")
+				case "cancel":
+					err = e.Cancel(ctx, "q", headSeq)
+				}
+				if err != nil {
+					t.Fatalf("%s head: %v", verb, err)
+				}
+
+				select {
+				case res := <-ch:
+					if res.err != nil || len(res.msgs) != 1 || res.msgs[0].SeqNumber != tailSeq {
+						t.Fatalf("long-poll after %s: msgs=%v err=%v want seq=%d", verb, res.msgs, res.err, tailSeq)
+					}
+					if res.dur >= time.Second {
+						t.Fatalf("long-poll took %v after %s (expected immediate wakeup << 1s)", res.dur, verb)
+					}
+				case <-time.After(1500 * time.Millisecond):
+					t.Fatalf("long-poll did not wake after %s on %s queue", verb, mode.name)
+				}
+			})
+		}
+	}
+
+	t.Run("standard_ungrouped_complete_does_not_wake_idle", func(t *testing.T) {
+		e, _ := testEngine(t)
+		mustQueue(t, e, "q", QueueConfig{LockDurationMs: 30_000, Ordering: OrderStandard})
+		if _, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("only")}); err != nil {
+			t.Fatal(err)
+		}
+		head := recvOne(t, e, "q")
+		wake, release := e.note.subscribe("q")
+		defer release()
+		if err := e.Complete(ctx, "q", head.SeqNumber, head.LockToken); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-wake:
+			t.Fatal("ungrouped OrderStandard Complete must not spuriously wake idle long-pollers")
+		default:
+		}
+	})
+
+	t.Run("group_fifo_defer_keeps_successor_blocked", func(t *testing.T) {
+		e, _ := testEngine(t)
+		mustQueue(t, e, "q", QueueConfig{LockDurationMs: 30_000, Ordering: OrderGroupFIFO})
+		if _, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("head"), GroupID: "g1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SendOne(ctx, "q", OutMessage{Body: []byte("tail"), GroupID: "g1"}); err != nil {
+			t.Fatal(err)
+		}
+		head := recvOne(t, e, "q")
+		wake, release := e.note.subscribe("q")
+		defer release()
+		if err := e.Defer(ctx, "q", head.SeqNumber, head.LockToken); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-wake:
+			t.Fatal("Defer keeps the head-of-line blocker active and must not spuriously wake waiters")
+		default:
+		}
+	})
+}

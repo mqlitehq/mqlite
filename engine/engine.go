@@ -1006,7 +1006,9 @@ func validateScheduleTime(atMs, nowMs int64) error {
 // retry/DLQ discipline (max_delivery_count, Reject); Cancel must not silently remove
 // them (MQLITE-66).
 func (e *Engine) Cancel(ctx context.Context, queue string, seq int64) error {
-	return e.inTx(ctx, func(ctx context.Context, tx *txn) error {
+	var hadGroup bool
+	err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
+		hadGroup = false
 		q, err := e.checkQueueLiveTx(ctx, tx, queue)
 		if err != nil {
 			return err
@@ -1015,25 +1017,31 @@ func (e *Engine) Cancel(ctx context.Context, queue string, seq int64) error {
 		if err := queueLiveAt(q, now); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `
+		var grp int
+		err = tx.QueryRowContext(ctx, `
 			DELETE FROM messages
 			 WHERE id=? AND queue=? AND state='scheduled' AND delivery_count=0
 			   AND EXISTS (SELECT 1 FROM queues cq
 			                WHERE cq.name=messages.queue AND cq.lifecycle_state='active'
-			                  AND (cq.expires_at=0 OR cq.expires_at>?))`, seq, queue, now)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
+			                  AND (cq.expires_at=0 OR cq.expires_at>?))
+			 RETURNING CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`, seq, queue, now).Scan(&grp)
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
-		tx.record(queue, "canceled", n)
+		if err != nil {
+			return err
+		}
+		hadGroup = grp != 0
+		tx.record(queue, "canceled", 1)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if e.shouldNotifyOrderedSettlement(queue, hadGroup) {
+		e.note.notify(queue)
+	}
+	return nil
 }
 
 // Compact reclaims free database pages to the OS (MQLITE-31). New local DBs use
