@@ -135,6 +135,26 @@ func (e *Engine) CompletedCounts() map[string]uint64 {
 	return out
 }
 
+// shouldNotifyOrderedSettlement reports whether completing, rejecting, or
+// canceling a message on queue may unblock a head-of-line successor parked in
+// Receive. Ordered queues (GroupFIFO / StrictFIFO) and messages carrying a
+// GroupID always notify; ungrouped standard queues skip the wake so idle
+// remote long-pollers do not issue redundant empty probes.
+func (e *Engine) shouldNotifyOrderedSettlement(queue string, hadGroup bool) bool {
+	if hadGroup {
+		return true
+	}
+	e.qmu.RLock()
+	q, ok := e.qcache[queue]
+	e.qmu.RUnlock()
+	if !ok {
+		// Fail-safe on cold cache or concurrent invalidation: notifying an
+		// unsubscribed queue is an in-memory no-op.
+		return true
+	}
+	return q.ordering != OrderStandard
+}
+
 // Complete removes a successfully-processed message while its lock lease is live.
 func (e *Engine) Complete(ctx context.Context, queue string, seq int64, token string) error {
 	if token == "" {
@@ -152,19 +172,33 @@ func (e *Engine) Complete(ctx context.Context, queue string, seq int64, token st
 		}
 	}
 	var removed int64
+	var hadGroup bool
 	err := e.settleOp(ctx, queue, seq, token, "completed", "", func(ctx context.Context, tx *txn, now int64) (int64, error) {
-		res, err := tx.ExecContext(ctx,
-			`DELETE FROM messages WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND `+liveMessageQueueSQL,
-			seq, queue, token, now, now)
+		// Reset per attempt: remote inTx may replay the closure.
+		removed = 0
+		hadGroup = false
+		var grp int
+		err := tx.QueryRowContext(ctx,
+			`DELETE FROM messages WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND `+liveMessageQueueSQL+`
+			 RETURNING CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`,
+			seq, queue, token, now, now).Scan(&grp)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
 		if err != nil {
 			return 0, err
 		}
-		// Assignment (not +=) keeps this retry-safe: the remote inTx may replay
-		// the closure, and we want the last attempt's count, not the sum.
-		removed, err = res.RowsAffected()
-		return removed, err
+		removed = 1
+		hadGroup = grp != 0
+		return removed, nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if e.shouldNotifyOrderedSettlement(queue, hadGroup) {
+		e.note.notify(queue)
+	}
+	return nil
 }
 
 // Abandon releases the lock and redelivers, or dead-letters if delivery_count
@@ -271,17 +305,32 @@ func (e *Engine) Reject(ctx context.Context, queue string, seq int64, token, rea
 			return err
 		}
 	}
-	return e.settleOp(ctx, queue, seq, token, "dead_lettered", argsHash, func(ctx context.Context, tx *txn, now int64) (int64, error) {
-		res, err := tx.ExecContext(ctx, `
+	var hadGroup bool
+	err := e.settleOp(ctx, queue, seq, token, "dead_lettered", argsHash, func(ctx context.Context, tx *txn, now int64) (int64, error) {
+		hadGroup = false
+		var grp int
+		err := tx.QueryRowContext(ctx, `
 			UPDATE messages SET state='dead_lettered', locked_until=0, lock_token=NULL,
 			    dead_letter_reason=?, dead_letter_description=?
-			 WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND `+liveMessageQueueSQL,
-			reason, nz(desc), seq, queue, token, now, now)
+			 WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND `+liveMessageQueueSQL+`
+			 RETURNING CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`,
+			reason, nz(desc), seq, queue, token, now, now).Scan(&grp)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
 		if err != nil {
 			return 0, err
 		}
-		return res.RowsAffected()
+		hadGroup = grp != 0
+		return 1, nil
 	})
+	if err != nil {
+		return err
+	}
+	if e.shouldNotifyOrderedSettlement(queue, hadGroup) {
+		e.note.notify(queue)
+	}
+	return nil
 }
 
 // Defer sets a message aside; it is later retrieved by seq via ReceiveDeferred.
@@ -639,10 +688,12 @@ func (e *Engine) CompleteBatch(ctx context.Context, queue string, items []Settle
 	settled := make(map[string]bool, len(rows))  // (seq, token) pairs this call actually deleted
 	replayed := make(map[string]bool, len(rows)) // (seq, token) pairs with a live receipt from an earlier settle
 	var removed int64
+	var anyGroup bool
 
 	err := e.inTx(e.leaseWriteContext(ctx), func(ctx context.Context, tx *txn) error {
 		// The remote inTx may replay this closure — never inherit a previous attempt's results.
 		removed = 0
+		anyGroup = false
 		for k := range settled {
 			delete(settled, k)
 		}
@@ -670,19 +721,23 @@ func (e *Engine) CompleteBatch(ctx context.Context, queue string, items []Settle
 			now := e.now()
 			sel, err := tx.QueryContext(ctx,
 				`DELETE FROM messages WHERE state='locked' AND locked_until>? AND `+liveMessageQueueSQL+` AND queue=? AND (id, lock_token) IN (VALUES `+pairs+`)
-					 RETURNING id, lock_token`, append([]any{now, now}, pairArgs(queue, group)...)...)
+					 RETURNING id, lock_token, CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`, append([]any{now, now}, pairArgs(queue, group)...)...)
 			if err != nil {
 				return err
 			}
 			for sel.Next() {
 				var id int64
 				var tok string
-				if err := sel.Scan(&id, &tok); err != nil {
+				var grp int
+				if err := sel.Scan(&id, &tok, &grp); err != nil {
 					sel.Close()
 					return err
 				}
 				settled[settleKey(id, tok)] = true
 				removed++
+				if grp != 0 {
+					anyGroup = true
+				}
 			}
 			if err := sel.Err(); err != nil {
 				sel.Close()
@@ -790,6 +845,9 @@ func (e *Engine) CompleteBatch(ctx context.Context, queue string, items []Settle
 		// Settled now, or already completed by the exact same request (lost-response replay).
 		k := settleKey(it.SeqNumber, it.LockToken)
 		out[i].Ok = settled[k] || replayed[k]
+	}
+	if (removed > 0 || len(replayed) > 0) && e.shouldNotifyOrderedSettlement(queue, anyGroup) {
+		e.note.notify(queue)
 	}
 	return out, nil
 }

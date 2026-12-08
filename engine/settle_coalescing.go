@@ -95,7 +95,7 @@ type settleMember struct {
 }
 
 const (
-	fastCompleteDeleteSQL = `DELETE FROM messages WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id`
+	fastCompleteDeleteSQL = `DELETE FROM messages WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id, CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`
 	fastAbandonUpdateSQL  = `UPDATE messages SET
 		state = CASE WHEN delivery_count >= (SELECT max_delivery_count FROM queues WHERE name=messages.queue)
 		             THEN 'dead_lettered'
@@ -110,7 +110,7 @@ const (
 	 WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING CAST(state AS BLOB)`
 	fastRejectUpdateSQL = `UPDATE messages SET state='dead_lettered', locked_until=0, lock_token=NULL,
 		dead_letter_reason=?, dead_letter_description=?
-	 WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id`
+	 WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id, CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`
 	fastDeferUpdateSQL = `UPDATE messages SET state='deferred', locked_until=0, lock_token=NULL
 	 WHERE id=? AND queue=? AND lock_token=? AND state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` RETURNING id`
 	fastSettleReceiptInsertSQL = `INSERT OR REPLACE INTO settlement_receipts(lock_token,queue,seq_number,operation,args,created_at,expires_at)
@@ -262,7 +262,7 @@ func (p *settleFastPlan) buildPipelineStmt(now int64) (libsqlcompat.PipelineStmt
 
 		deleteSQL := `DELETE FROM messages
 			 WHERE state='locked' AND locked_until>? AND ` + liveMessageQueueSQL + ` AND queue=? AND (id, lock_token) IN (VALUES ` + pairs + `)
-			 RETURNING id, CAST(lock_token AS BLOB)`
+			 RETURNING id, CAST(lock_token AS BLOB), CASE WHEN group_id IS NULL THEN 0 ELSE 1 END`
 		deleteArgs := make([]any, 0, 2+len(pArgs))
 		deleteArgs = append(deleteArgs, now, now)
 		deleteArgs = append(deleteArgs, pArgs...)
@@ -299,16 +299,21 @@ func (e *Engine) applyFastSettleResult(plan *settleFastPlan, sr libsqlcompat.Pip
 	if plan.kind == settleOpCompleteBatch {
 		delRows := sr.BatchRows[2]
 		settled := make(map[string]bool, len(delRows))
+		anyGroup := false
 		for _, row := range delRows {
-			if len(row) != 2 {
+			if len(row) != 3 {
 				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid complete batch delete row width %d", len(row)))
 			}
 			id, ok := row[0].(int64)
 			tok, tokOK := pipelineRowQueueName(row[1])
-			if !ok || id <= 0 || !tokOK || tok == "" {
+			grp, grpOK := row[2].(int64)
+			if !ok || id <= 0 || !tokOK || tok == "" || !grpOK {
 				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid complete batch delete row values"))
 			}
 			settled[settleKey(id, tok)] = true
+			if grp != 0 {
+				anyGroup = true
+			}
 		}
 		recRows := sr.BatchRows[3]
 		receiptOK := make(map[string]bool, len(recRows))
@@ -334,23 +339,35 @@ func (e *Engine) applyFastSettleResult(plan *settleFastPlan, sr libsqlcompat.Pip
 				out[i].Ok = settled[k] || receiptOK[k]
 			}
 		}
-		return out, "", nil
+		notifyQ := ""
+		if (len(settled) > 0 || len(receiptOK) > 0) && e.shouldNotifyOrderedSettlement(plan.queue, anyGroup) {
+			notifyQ = plan.queue
+		}
+		return out, notifyQ, nil
 	}
 
 	mutRows := sr.BatchRows[1]
 	if len(mutRows) > 0 {
-		if len(mutRows) != 1 || len(mutRows[0]) != 1 {
-			return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid settle mutation row shape"))
-		}
 		switch plan.kind {
 		case settleOpComplete:
+			if len(mutRows) != 1 || len(mutRows[0]) != 2 {
+				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid complete mutation row shape"))
+			}
 			gotID, ok := mutRows[0][0].(int64)
-			if !ok || gotID != plan.seq {
+			grp, grpOK := mutRows[0][1].(int64)
+			if !ok || gotID != plan.seq || !grpOK {
 				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: unexpected complete delete id %v", mutRows[0][0]))
 			}
 			e.recordMessage(plan.queue, "completed", 1, epoch)
-			return nil, "", nil
+			notifyQ := ""
+			if e.shouldNotifyOrderedSettlement(plan.queue, grp != 0) {
+				notifyQ = plan.queue
+			}
+			return nil, notifyQ, nil
 		case settleOpAbandon:
+			if len(mutRows) != 1 || len(mutRows[0]) != 1 {
+				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid settle mutation row shape"))
+			}
 			state, ok := pipelineRowQueueName(mutRows[0][0])
 			if !ok || state == "" {
 				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid abandon state %T", mutRows[0][0]))
@@ -361,14 +378,25 @@ func (e *Engine) applyFastSettleResult(plan *settleFastPlan, sr libsqlcompat.Pip
 			}
 			return nil, plan.queue, nil
 		case settleOpReject:
+			if len(mutRows) != 1 || len(mutRows[0]) != 2 {
+				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid reject mutation row shape"))
+			}
 			gotID, ok := mutRows[0][0].(int64)
-			if !ok || gotID != plan.seq {
+			grp, grpOK := mutRows[0][1].(int64)
+			if !ok || gotID != plan.seq || !grpOK {
 				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: unexpected reject id %v", mutRows[0][0]))
 			}
 			e.recordMessage(plan.queue, "dead_lettered", 1, epoch)
 			e.recordMessage(plan.queue, "rejected", 1, epoch)
-			return nil, "", nil
+			notifyQ := ""
+			if e.shouldNotifyOrderedSettlement(plan.queue, grp != 0) {
+				notifyQ = plan.queue
+			}
+			return nil, notifyQ, nil
 		case settleOpDefer:
+			if len(mutRows) != 1 || len(mutRows[0]) != 1 {
+				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: invalid settle mutation row shape"))
+			}
 			gotID, ok := mutRows[0][0].(int64)
 			if !ok || gotID != plan.seq {
 				return nil, "", unknownRemoteWrite(fmt.Errorf("mqlite: unexpected defer id %v", mutRows[0][0]))
@@ -382,8 +410,13 @@ func (e *Engine) applyFastSettleResult(plan *settleFastPlan, sr libsqlcompat.Pip
 	// Step 3 checks for an existing live receipt matching this exact request.
 	lookupRows := sr.BatchRows[3]
 	if len(lookupRows) > 0 {
-		if plan.kind == settleOpAbandon {
+		switch plan.kind {
+		case settleOpAbandon:
 			return nil, plan.queue, nil
+		case settleOpComplete, settleOpReject:
+			if e.shouldNotifyOrderedSettlement(plan.queue, false) {
+				return nil, plan.queue, nil
+			}
 		}
 		return nil, "", nil
 	}

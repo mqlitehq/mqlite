@@ -9991,6 +9991,9 @@ func TestRemoteSettlePipelineIsolationReplayAndEdgeCases(t *testing.T) {
 		t.Fatalf("short BatchRows err=%v, want ErrOutcomeUnknown", err)
 	}
 	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpComplete, seq: 9}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(8)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("narrow Complete row err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpComplete, seq: 9}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(8), int64(0)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("mismatched Complete seq err=%v, want ErrOutcomeUnknown", err)
 	}
 	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpCompleteBatch}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, {{int64(1)}}, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
@@ -9999,14 +10002,26 @@ func TestRemoteSettlePipelineIsolationReplayAndEdgeCases(t *testing.T) {
 	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpCompleteBatch}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(1)}}, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("narrow CompleteBatch receipt row err=%v, want ErrOutcomeUnknown", err)
 	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpAbandon}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(1), int64(0)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("wide Abandon row err=%v, want ErrOutcomeUnknown", err)
+	}
 	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpAbandon}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(1)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("bad Abandon state type err=%v, want ErrOutcomeUnknown", err)
 	}
 	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpReject, seq: 5}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(4)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("narrow Reject row err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpReject, seq: 5}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(4), int64(0)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("mismatched Reject seq err=%v, want ErrOutcomeUnknown", err)
 	}
 	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpDefer, seq: 5}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(4)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("mismatched Defer seq err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, _, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpDefer, seq: 5}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, {{int64(5), int64(0)}}, nil, nil, nil}}, 0); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("wide Defer row err=%v, want ErrOutcomeUnknown", err)
+	}
+	if _, notifyQ, err := e.applyFastSettleResult(&settleFastPlan{kind: settleOpComplete, queue: "uncached-ordered"}, libsqlcompat.PipelineStepResult{BatchRows: [][][]any{nil, nil, nil, {{int64(1)}}, nil}}, 0); err != nil || notifyQ != "uncached-ordered" {
+		t.Fatalf("receipt replay on uncached queue: notifyQ=%q err=%v", notifyQ, err)
 	}
 
 	// Contended multi-queue renewalGroup & settleGroup retry cleanly across a
@@ -10676,5 +10691,205 @@ func TestRemoteReceivePipelineSameQueueCancelAndEdgeCases(t *testing.T) {
 	}
 	if _, outcome, permit, err := e.coalesceFastReceive(ctx, &receiveFastPlan{queue: queueRow{name: "q"}, count: 1}); outcome != receiveCoalesceSkipped || permit != nil || err != nil {
 		t.Fatalf("closed coalesceFastReceive outcome=%v permit=%v err=%v", outcome, permit, err)
+	}
+}
+
+// Regression test: MaxMessages=16 (the documented fast batch cap) with default
+// 1 MiB MaxMessageBytes and 32 MiB maxResponseBytes must stay on the 1-RTT
+// Hrana pipeline instead of falling off an integer-division budget cliff to
+// 18-RTT interactive inTx.
+func TestRemoteFastBatchReceiveCoversMax16(t *testing.T) {
+	ctx := context.Background()
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+
+	if err := e.CreateQueue(ctx, "q16", QueueConfig{LockDurationMs: 30_000}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 32; i++ {
+		if _, err := e.SendOne(ctx, "q16", OutMessage{Body: []byte(fmt.Sprintf("msg-%02d", i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Warm the queue metadata cache once so we measure steady-state Receive cost.
+	if _, err := e.loadQueue(ctx, "q16"); err != nil {
+		t.Fatal(err)
+	}
+
+	before := f.snapshot()
+	msgs1, err := e.Receive(ctx, "q16", ReceiveOptions{MaxMessages: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := f.snapshot()
+	if len(msgs1) != 16 {
+		t.Fatalf("Receive(Max=16) returned %d messages, want 16", len(msgs1))
+	}
+	deltaHTTP := after.Requests - before.Requests
+	deltaBatches := after.Batches - before.Batches
+	if deltaHTTP > 2 || deltaBatches != 1 {
+		t.Fatalf("Receive(Max=16) fell off 1-RTT fast path: http_reqs=%d batches=%d (want <=2 http_reqs, 1 Hrana batch)", deltaHTTP, deltaBatches)
+	}
+
+	// Same check with AttemptID enabled + exact replay verification.
+	before = f.snapshot()
+	msgs2, err := e.Receive(ctx, "q16", ReceiveOptions{MaxMessages: 16, AttemptID: "att-max16"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after = f.snapshot()
+	if len(msgs2) != 16 {
+		t.Fatalf("Receive(Max=16, AttemptID) returned %d messages, want 16", len(msgs2))
+	}
+	deltaHTTP = after.Requests - before.Requests
+	deltaBatches = after.Batches - before.Batches
+	if deltaHTTP > 2 || deltaBatches != 1 {
+		t.Fatalf("Receive(Max=16, AttemptID) fell off 1-RTT fast path: http_reqs=%d batches=%d (want <=2 http_reqs, 1 Hrana batch)", deltaHTTP, deltaBatches)
+	}
+	replay, err := e.Receive(ctx, "q16", ReceiveOptions{MaxMessages: 16, AttemptID: "att-max16"})
+	if err != nil || len(replay) != 16 {
+		t.Fatalf("AttemptID replay: len=%d err=%v", len(replay), err)
+	}
+	for i := range msgs2 {
+		if replay[i].SeqNumber != msgs2[i].SeqNumber || replay[i].LockToken != msgs2[i].LockToken {
+			t.Fatalf("replay[%d] mismatch: got (%d,%s) want (%d,%s)",
+				i, replay[i].SeqNumber, replay[i].LockToken, msgs2[i].SeqNumber, msgs2[i].LockToken)
+		}
+	}
+
+	// Lowered maxResponseBytes must still fall back to exact per-row budget enforcement.
+	oldBudget := maxResponseBytes
+	maxResponseBytes = 4096
+	defer func() { maxResponseBytes = oldBudget }()
+	if got := e.maxFastBatchByBudget(); got != 0 {
+		t.Fatalf("maxFastBatchByBudget with 4KiB cap = %d, want 0", got)
+	}
+}
+
+// Remote 1-RTT / settleGroup settlement parity: Complete, CompleteBatch, Reject,
+// and Cancel on ordered or grouped queues must wake parked long-pollers without
+// waking idle waiters on ungrouped standard queues.
+func TestRemoteOrderedSettlementWakesLongPoll(t *testing.T) {
+	ctx := context.Background()
+	f := newSQLiteHranaFixture(t)
+	e := f.openEngine(t, true)
+
+	cases := []struct {
+		queue    string
+		ordering OrderingMode
+		groupID  string
+		verb     string
+	}{
+		{"r-gf-comp", OrderGroupFIFO, "g1", "complete"},
+		{"r-gf-batch", OrderGroupFIFO, "g1", "complete_batch"},
+		{"r-gf-rej", OrderGroupFIFO, "g1", "reject"},
+		{"r-sf-comp", OrderStrictFIFO, "", "complete"},
+		{"r-std-grp", OrderStandard, "g1", "complete"},
+		{"r-gf-can", OrderGroupFIFO, "g1", "cancel"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.queue, func(t *testing.T) {
+			if err := e.CreateQueue(ctx, tc.queue, QueueConfig{LockDurationMs: 30_000, Ordering: tc.ordering}); err != nil {
+				t.Fatal(err)
+			}
+			var headSeq int64
+			var headMsg *Message
+			var err error
+			if tc.verb == "cancel" {
+				headSeq, err = e.Schedule(ctx, tc.queue, OutMessage{Body: []byte("head"), GroupID: tc.groupID}, e.now()+60_000)
+			} else {
+				headSeq, err = e.SendOne(ctx, tc.queue, OutMessage{Body: []byte("head"), GroupID: tc.groupID})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			tailSeq, err := e.SendOne(ctx, tc.queue, OutMessage{Body: []byte("tail"), GroupID: tc.groupID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.verb != "cancel" {
+				got, err := e.Receive(ctx, tc.queue, ReceiveOptions{MaxMessages: 1})
+				if err != nil || len(got) != 1 || got[0].SeqNumber != headSeq {
+					t.Fatalf("claim head: msgs=%v err=%v", got, err)
+				}
+				headMsg = got[0]
+			}
+
+			type recvResult struct {
+				msgs []*Message
+				err  error
+				dur  time.Duration
+			}
+			beforeRecv := f.snapshot().Requests
+			ch := make(chan recvResult, 1)
+			go func() {
+				t0 := time.Now()
+				msgs, err := e.Receive(ctx, tc.queue, ReceiveOptions{MaxMessages: 1, WaitMs: 5000})
+				ch <- recvResult{msgs: msgs, err: err, dur: time.Since(t0)}
+			}()
+			waitForQueueWaiter(t, e, tc.queue)
+			// Wait until the remote Receive has completed its blocked initial probe + claim
+			// round (at least 2 HTTP POSTs) and is truly parked on the notifier channel.
+			parkDL := time.Now().Add(2 * time.Second)
+			for f.snapshot().Requests < beforeRecv+2 {
+				if time.Now().After(parkDL) {
+					t.Fatalf("remote Receive on %s did not finish initial blocked claim before parking", tc.queue)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(15 * time.Millisecond)
+
+			switch tc.verb {
+			case "complete":
+				err = e.Complete(ctx, tc.queue, headMsg.SeqNumber, headMsg.LockToken)
+			case "complete_batch":
+				res, berr := e.CompleteBatch(ctx, tc.queue, []SettleItem{{SeqNumber: headMsg.SeqNumber, LockToken: headMsg.LockToken}})
+				if berr != nil || len(res) != 1 || !res[0].Ok {
+					t.Fatalf("CompleteBatch res=%+v err=%v", res, berr)
+				}
+			case "reject":
+				err = e.Reject(ctx, tc.queue, headMsg.SeqNumber, headMsg.LockToken, "poison", "")
+			case "cancel":
+				err = e.Cancel(ctx, tc.queue, headSeq)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", tc.verb, err)
+			}
+
+			select {
+			case res := <-ch:
+				if res.err != nil || len(res.msgs) != 1 || res.msgs[0].SeqNumber != tailSeq {
+					t.Fatalf("remote long-poll after %s: msgs=%v err=%v want seq=%d", tc.verb, res.msgs, res.err, tailSeq)
+				}
+				if res.dur >= time.Second {
+					t.Fatalf("remote long-poll took %v after %s (expected immediate wakeup << 1s)", res.dur, tc.verb)
+				}
+			case <-time.After(1500 * time.Millisecond):
+				t.Fatalf("remote long-poll did not wake after %s on %s", tc.verb, tc.queue)
+			}
+		})
+	}
+
+	// Standard ungrouped remote Complete must NOT wake idle waiters.
+	if err := e.CreateQueue(ctx, "r-std-ungrouped", QueueConfig{LockDurationMs: 30_000, Ordering: OrderStandard}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SendOne(ctx, "r-std-ungrouped", OutMessage{Body: []byte("only")}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.Receive(ctx, "r-std-ungrouped", ReceiveOptions{MaxMessages: 1})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("claim standard: %v %v", got, err)
+	}
+	wake, release := e.note.subscribe("r-std-ungrouped")
+	defer release()
+	if err := e.Complete(ctx, "r-std-ungrouped", got[0].SeqNumber, got[0].LockToken); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-wake:
+		t.Fatal("ungrouped remote OrderStandard Complete must not spuriously wake idle waiters")
+	default:
 	}
 }

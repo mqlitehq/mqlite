@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -79,10 +80,19 @@ type receiveMember struct {
 }
 
 func (e *Engine) maxFastBatchByBudget() int {
-	// Conservative worst-case wire estimate per message: 2x maxMsgBytes covers
-	// base64 expansion (~4/3x) plus JSON escaping and fixed metadata allowance.
-	perMsg := 2*e.maxMsgBytes + 64<<10
-	if perMsg <= 0 || maxResponseBytes < perMsg {
+	if e.maxMsgBytes <= 0 {
+		return 0
+	}
+	// Conservative worst-case wire estimate per message: base64 expands a binary
+	// Body by ceil(4/3) without JSON escaping, plus 64 KiB for fixed fields,
+	// metadata, and JSON escaping. At the default 1 MiB body cap and 32 MiB
+	// response budget, this cleanly permits the full maxFastBatchClaim (16).
+	b64Body := e.maxMsgBytes + (e.maxMsgBytes+2)/3
+	if b64Body < e.maxMsgBytes || b64Body > math.MaxInt64-(64<<10) {
+		return 0
+	}
+	perMsg := b64Body + 64<<10
+	if maxResponseBytes < perMsg {
 		return 0
 	}
 	n := int(maxResponseBytes / perMsg)
