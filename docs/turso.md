@@ -84,6 +84,14 @@ remaining pool connections. Over `libsql://` (HTTP Hrana):
   `dedup_window_ms > 0` sends and `Complete`, and 1-RTT fenced
   `UPDATE ... RETURNING` for single-message `PeekLock` claims; any cached
   metadata or roster drift returns zero rows and falls back cleanly to `inTx`.
+- **Batch Peek-Lock `Receive`** (with or without `receive_attempt_id`) claims up
+  to **16** messages in one round trip. A request for more than 16
+  (`max_messages` allows 256), or a response-size budget below 16 messages, is
+  served by the interactive transaction path with several round trips. Over a
+  high-latency link and a short lock duration, the first messages of such a batch
+  can lose part of their lease before the response arrives. Keep managed
+  `Receiver` concurrency (the effective prefetch is clamped to it) at 16 or
+  below per Receiver on remote storage, or run several Receivers.
 - **Pending write-group coalescing** merges compatible queued `RenewBatch` calls
   and queued fenced `SendOne` / `Schedule` calls — including direct queues,
   single/multi-subscription topic fan-out, and dedup-enabled sends — as

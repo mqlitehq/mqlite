@@ -26,3 +26,7 @@
 coverage.html
 cover.txt
 /sdkcheck
+
+# python helper bytecode
+__pycache__/
+*.pyc

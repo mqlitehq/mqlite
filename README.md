@@ -294,6 +294,8 @@ own retry policies.
 `WithConcurrency(C)` limits concurrently executing handlers. Renewal shutdown and
 settlement can overlap later handlers, but the Receiver bounds all claimed work to
 `C + effective prefetch` deliveries (at most `2C`, and `2C` by default).
+Against a remote Turso/libSQL broker, keep `C` (and therefore the effective
+prefetch) at 16 or below: larger batches leave the single-round-trip claim path.
 A single 30-second confirmation budget starts when the handler returns. It includes
 joining its last in-flight renewal, then the exact Complete/Abandon request, retries
 and backoff; each settlement request has at most fifteen seconds. The loop reuses the original

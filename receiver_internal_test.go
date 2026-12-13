@@ -68,6 +68,7 @@ type fakeSource struct {
 	abandonFn             func(context.Context) error
 	renewFn               func(context.Context) error
 	renewDeadlineFn       func(context.Context) (time.Time, error)
+	renewLeaseFn          func(context.Context) (renewalLease, error)
 	renewResponseRTT      time.Duration
 	renewCoarseClock      bool
 	renewClockUnavailable bool
@@ -146,9 +147,12 @@ func (f *fakeSource) renewDeadline(ctx context.Context, queue string, seq int64,
 	f.mu.Lock()
 	f.renewCalls++
 	f.deadlineRenewCalls++
-	fn, err := f.renewDeadlineFn, f.renewErr
+	fn, leaseFn, err := f.renewDeadlineFn, f.renewLeaseFn, f.renewErr
 	rtt, coarse, unavailable := f.renewResponseRTT, f.renewCoarseClock, f.renewClockUnavailable
 	f.mu.Unlock()
+	if leaseFn != nil {
+		return leaseFn(ctx)
+	}
 	if fn != nil {
 		deadline, err := fn(ctx)
 		return renewalLease{deadline: deadline, responseRTT: rtt, coarseClock: coarse, clockUnavailable: unavailable}, err
@@ -4446,6 +4450,137 @@ func TestSettlementHandoffSharesConfirmationBudget(t *testing.T) {
 		}
 	default:
 		t.Fatal("exhausted confirmation budget was silent")
+	}
+}
+
+// A healthy, instantly-returning renewal of a realistic (1s, the minimum
+// explicit lock duration) lease must be paced at a fraction of the lease rather
+// than re-issued back to back. Each renewal is a write on the broker's single
+// remote writer, so a request storm here would amplify load exactly when a slow
+// handler needs its lease most. The standalone Go SDK pins the same contract;
+// keeping it here makes an engine/client change fail in this repository first.
+func TestReceiverRenewalCadenceIsPacedForHealthyShortLease(t *testing.T) {
+	const (
+		lease   = time.Second
+		runtime = 1500 * time.Millisecond
+	)
+	f := &fakeSource{}
+	message := &Message{SequenceNumber: 1, LockedUntil: time.Now().Add(lease), queue: "q", s: f}
+	var renewCalls int32
+	f.renewDeadlineFn = func(context.Context) (time.Time, error) {
+		atomic.AddInt32(&renewCalls, 1)
+		return time.Now().Add(lease), nil
+	}
+	observed := make(chan error, 4)
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { observed <- err })})
+	r.process(context.Background(), message, func(ctx context.Context, _ *Message) error {
+		select {
+		case <-time.After(runtime):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, func() {}, func() bool { return false }, func(error, bool) {}, false)
+
+	// Renewal fires near one third of the lease (about 330ms), so a 1.5s handler
+	// needs roughly 4-6 calls including the handoff. Tens of calls mean the loop
+	// is no longer paced by the lease.
+	if got := atomic.LoadInt32(&renewCalls); got < 2 || got > 12 {
+		t.Fatalf("renew calls = %d over %v with a %v lease, want a paced 2..12", got, runtime, lease)
+	}
+	f.mu.Lock()
+	completes, abandons := f.completeCalls, f.abandonCalls
+	f.mu.Unlock()
+	if completes != 1 || abandons != 0 || len(observed) != 0 {
+		t.Fatalf("complete/abandon/errors = %d/%d/%d, want 1/0/0", completes, abandons, len(observed))
+	}
+}
+
+// Under a realistic 1.5s lease and a measured high-RTT jitter spike (~760ms),
+// remaining lease drops below 2*RTT+headroom so renewalDelay returns 0. Because
+// real transports measure actual RPC duration as responseRTT, the loop stays
+// self-throttled at <= 1/RTT during the spike and immediately returns to paced
+// ~1/3-lease cadence once RTT recovers (instead of staying stuck at delay==0).
+func TestReceiverRenewalCadenceBoundsHighRTTJitterAndRecovers(t *testing.T) {
+	const (
+		lease       = 1500 * time.Millisecond
+		spikeRemain = 1100 * time.Millisecond
+		spikeRTT    = 760 * time.Millisecond
+		calmRTT     = 15 * time.Millisecond
+		runtime     = 3000 * time.Millisecond
+	)
+	f := &fakeSource{}
+	message := &Message{
+		SequenceNumber:        1,
+		LockedUntil:           time.Now().Add(lease),
+		localLeaseResponseRTT: calmRTT,
+		queue:                 "q",
+		s:                     f,
+	}
+	var callsMu sync.Mutex
+	var starts []time.Time
+	var ends []time.Time
+	f.renewLeaseFn = func(ctx context.Context) (renewalLease, error) {
+		started := time.Now()
+		callsMu.Lock()
+		call := len(starts) + 1
+		starts = append(starts, started)
+		callsMu.Unlock()
+		wait := calmRTT
+		if call <= 2 {
+			wait = spikeRTT
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return renewalLease{}, ctx.Err()
+		case <-timer.C:
+		}
+		finished := time.Now()
+		callsMu.Lock()
+		ends = append(ends, finished)
+		callsMu.Unlock()
+		deadline := started.Add(lease)
+		if call <= 2 {
+			deadline = finished.Add(spikeRemain)
+		}
+		return renewalLease{
+			deadline:    deadline,
+			responseRTT: finished.Sub(started),
+		}, nil
+	}
+	observed := make(chan error, 4)
+	r := newReceiver(f, "q", []ReceiverOption{WithAutoRenew(), WithErrorHandler(func(err error) { observed <- err })})
+	r.process(context.Background(), message, func(ctx context.Context, _ *Message) error {
+		select {
+		case <-time.After(runtime):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, func() {}, func() bool { return false }, func(error, bool) {}, false)
+
+	callsMu.Lock()
+	gotStarts := append([]time.Time(nil), starts...)
+	gotEnds := append([]time.Time(nil), ends...)
+	callsMu.Unlock()
+	if len(gotStarts) < 4 || len(gotStarts) > 8 {
+		t.Fatalf("renew calls = %d over %v across 760ms spike + 15ms recovery, want bounded 4..8", len(gotStarts), runtime)
+	}
+	if len(gotEnds) >= 3 && len(gotStarts) >= 4 {
+		// Call 3 ran at calmRTT (15ms), so call 4 must wait near lease/3 (~490ms),
+		// proving recovery from the delay==0 spike branch (a latched 760ms RTT would
+		// keep 2*RTT > lease and spin at delay==0).
+		if gap := gotStarts[3].Sub(gotEnds[2]); gap < 200*time.Millisecond {
+			t.Fatalf("post-recovery renewal gap = %v after calm 15ms call, want paced >= 200ms", gap)
+		}
+	}
+	f.mu.Lock()
+	completes, abandons := f.completeCalls, f.abandonCalls
+	f.mu.Unlock()
+	if completes != 1 || abandons != 0 || len(observed) != 0 {
+		t.Fatalf("complete/abandon/errors = %d/%d/%d, want 1/0/0", completes, abandons, len(observed))
 	}
 }
 
