@@ -127,10 +127,25 @@ primary_region = "sin"            # pick a region near you
   auto_start_machines  = true               # start on the next request
   min_machines_running = 0                  # scale to zero
 
+  [http_service.concurrency]
+    type       = "requests"                 # long-poll Receive holds a connection for its wait window
+    soft_limit = 160                        # avoid Fly's default 20/25 connection cap starving sends
+    hard_limit = 200                        # size above peak long-poll consumers + active callers
+
 [[vm]]
   size   = "shared-cpu-1x"                  # lowest shared CPU
   memory = "256mb"                          # lowest memory
 ```
+
+> **Concurrency limit sizing:** If `[http_service.concurrency]` is omitted,
+> Fly.io defaults to `type = "connections", soft_limit = 20, hard_limit = 25`.
+> Each idle long-poll `Receive` holds an in-flight backend connection for up to
+> its configured wait duration (up to 20 s). Once concurrent long-poll
+> consumers plus active callers exceed 25, Fly Proxy queues new requests before
+> they reach `mqlite`, which can stall or time out `Send` calls and `/healthz`
+> probes even while the broker is otherwise idle. Use `type = "requests"` and
+> size `soft_limit` / `hard_limit` above your peak long-poll consumer count plus
+> expected burst callers, staying within your Machine's CPU and memory budget.
 
 ```bash
 fly apps create your-mqlite
