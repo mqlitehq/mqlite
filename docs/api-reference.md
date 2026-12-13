@@ -439,6 +439,9 @@ is terminal. Renew and settlement use separate retry policies.
   `receive_attempt_id` (string, optional idempotency key —
   a Peek-Lock retry replays the same batch while all saved leases remain valid;
   Receive-and-Delete replays its tokenless saved response).
+  On a remote Turso/libSQL broker, `max_messages` up to 16 is claimed in one
+  round trip; larger values are valid but use a slower multi-round-trip path (see
+  [turso.md](turso.md)).
 - **Response** `ReceiveResponse`: `messages` ([Message]) — each carries a
   `lock_token` to settle with (peek-lock mode).
 

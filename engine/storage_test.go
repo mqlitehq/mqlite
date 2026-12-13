@@ -10785,6 +10785,12 @@ func TestRemoteOrderedSettlementWakesLongPoll(t *testing.T) {
 		{"r-gf-rej", OrderGroupFIFO, "g1", "reject"},
 		{"r-sf-comp", OrderStrictFIFO, "", "complete"},
 		{"r-std-grp", OrderStandard, "g1", "complete"},
+		// Grouped messages on a standard queue still block their group head, so
+		// every remote settlement verb must wake the parked long-poll. These
+		// pin the CompleteBatch and Reject group flags read from the fused
+		// pipeline rows (a dropped flag was previously undetected).
+		{"r-std-grp-batch", OrderStandard, "g1", "complete_batch"},
+		{"r-std-grp-rej", OrderStandard, "g1", "reject"},
 		{"r-gf-can", OrderGroupFIFO, "g1", "cancel"},
 	}
 

@@ -12,6 +12,39 @@ upgrade notes before replacing a broker.
 
 ## Unreleased
 
+### Remote write and consume pipeline (Turso/libSQL)
+
+- **Behavior change — retry semantics:** confirmed pre-COMMIT contention (for
+  example exhausted `SQLITE_BUSY` retries before the write began) and the new
+  write-admission backpressure now return HTTP `503 unavailable` with
+  `Retry-After: 1` (`ErrUnavailable` in the Go clients). Exhausted pre-COMMIT
+  `SQLITE_BUSY` previously fell through `Server.fail` to HTTP `500 internal`
+  (graceful-shutdown claim draining was already `503 unavailable`). The
+  broker confirmed the write did not commit, so it is safe to retry with backoff.
+  This is distinct from `503 outcome_unknown` (`ErrOutcomeUnknown`), where the
+  write may have committed and must be reconciled (use `MessageID` dedup or an
+  idempotent business key) rather than blindly resent. Callers that retried only
+  on `500`, or treated every `503` alike, should be reviewed.
+- Mutations on a remote database pass through one bounded in-process
+  single-writer admission queue (`renew > urgent > normal > background`, 1024
+  waiters by default). Overflow is reported as `503 unavailable`. Concurrent
+  callers no longer collide with each other on `SQLITE_BUSY`.
+- Single-operation `Send`/`Schedule`/`Complete`/claim paths, batch `Receive`
+  (up to 16 messages, with or without `receive_attempt_id`), settlements and
+  renewals use 1-round-trip fast paths and coalesce concurrent callers into one
+  Hrana pipeline. Empty `Receive` polls start with a read-only probe and take no
+  write slot. Local SQLite semantics are unchanged apart from the wake fix below.
+- Fix: completing, rejecting, canceling or batch-completing a message on a
+  `GroupFIFO`/`StrictFIFO` queue (or a grouped message on any queue) now wakes
+  parked long-poll `Receive` calls on both backends. Previously the next message
+  of the group could wait up to the full 20-second poll.
+- Fix: a remote `Receive` with `max_messages` of exactly 16 stayed on the
+  1-round-trip path only up to 15 because of an integer-division budget cliff; it
+  now covers 16. `max_messages` above 16 still uses the multi-round-trip
+  transaction path, which is slower and can consume part of a short lock
+  duration before the response returns; keep remote Receiver concurrency (and
+  therefore prefetch) at 16 or below, or run several Receivers.
+
 ### Protect managed Receiver leases under high WAN RTT
 
 - Return `X-Mqlite-Server-Elapsed-Ms`, a monotonic lower bound on broker
