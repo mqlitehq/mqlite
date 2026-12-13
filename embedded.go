@@ -456,7 +456,7 @@ func (e *Embedded) Status(ctx context.Context) (StatusInfo, error) {
 // are explicitly not applicable to an in-process engine.
 func (e *Embedded) Observe(ctx context.Context) (Observation, error) {
 	return Observation{
-		ObservabilitySnapshot: e.eng.Observability(ctx), Access: "embedded", Version: version.Version,
+		ObservabilitySnapshot: e.eng.Observability(ctx), Access: "embedded", Version: version.Reported(),
 		HTTP: wire.HTTPObservation{State: "not_applicable", Requests: []wire.RequestObservation{}, Authentication: []wire.AuthenticationObservation{}, HandlerLatency: []wire.RPCLatencyObservation{}},
 	}, nil
 }

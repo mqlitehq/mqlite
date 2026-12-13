@@ -32,9 +32,10 @@ import (
 
 const (
 	serverName      = "mqlite-mcp"
-	serverVersion   = ver.Version
 	defaultProtocol = "2024-11-05"
 )
+
+var serverVersion = ver.Reported()
 
 var broker struct {
 	endpoint string
