@@ -93,6 +93,12 @@ docker run -d --name mqlite -p 6754:6754 \
   Scraping uses the same API port; enabled discovery includes `"metrics":"/metrics"`.
   With the console enabled, opening the root URL in a browser redirects to `/ui/`;
   curl and JSON clients continue to receive the discovery card.
+- **Unreleased demo/canary builds:** official releases always report the tagged
+  `internal/version.Version` constant and never set `BuildVersion`. When building
+  an unreleased demo or canary binary from source, you may pass
+  `-ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=<label>"`
+  so `/`, `/Status`, `/Observe`, and `mqlite version` clearly distinguish it from
+  published releases; never pass `BuildVersion` in official release pipelines.
 
 ## Fly.io (minimal cost)
 

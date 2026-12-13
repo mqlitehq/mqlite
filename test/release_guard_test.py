@@ -383,6 +383,23 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertNotIn("-json", build)
         self.assertIn("args: build --snapshot --clean", (ROOT / guard.CI_PATH).read_text())
 
+    def test_official_release_surfaces_never_set_build_version(self):
+        # internal/version.BuildVersion is reserved for unreleased demo/canary
+        # builds. Official release pipelines must leave it unset so shipped
+        # binaries always self-report the release-guarded Version constant.
+        official_surfaces = (
+            ROOT / "Dockerfile",
+            ROOT / ".goreleaser.yaml",
+            ROOT / ".github/workflows/ci.yml",
+            ROOT / ".github/workflows/release.yml",
+            ROOT / ".github/workflows/release-image.yml",
+            ROOT / ".github/scripts/image_candidate.py",
+        )
+        for path in official_surfaces:
+            with self.subTest(surface=str(path.relative_to(ROOT))):
+                self.assertNotIn("BuildVersion", path.read_text(),
+                                 "Official release and CI build surfaces must never set BuildVersion")
+
 
 if __name__ == "__main__":
     unittest.main()
