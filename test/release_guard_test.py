@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 
@@ -383,22 +384,63 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertNotIn("-json", build)
         self.assertIn("args: build --snapshot --clean", (ROOT / guard.CI_PATH).read_text())
 
+    def _build_version_surfaces(self, root):
+        surfaces = [root / "Dockerfile", root / ".goreleaser.yaml"]
+        for directory in (root / ".github/workflows", root / ".github/scripts"):
+            if directory.is_dir():
+                surfaces.extend(sorted(p for p in directory.rglob("*") if p.is_file()))
+        return surfaces
+
+    def _find_build_version_violations(self, root):
+        surfaces = self._build_version_surfaces(root)
+        self.assertTrue(surfaces, "Expected official release/CI surfaces to scan")
+        return [
+            path.relative_to(root).as_posix()
+            for path in surfaces
+            if "BuildVersion" in path.read_text(encoding="utf-8", errors="replace")
+        ]
+
     def test_official_release_surfaces_never_set_build_version(self):
         # internal/version.BuildVersion is reserved for unreleased demo/canary
         # builds. Official release pipelines must leave it unset so shipped
         # binaries always self-report the release-guarded Version constant.
-        official_surfaces = (
-            ROOT / "Dockerfile",
-            ROOT / ".goreleaser.yaml",
-            ROOT / ".github/workflows/ci.yml",
-            ROOT / ".github/workflows/release.yml",
-            ROOT / ".github/workflows/release-image.yml",
-            ROOT / ".github/scripts/image_candidate.py",
-        )
-        for path in official_surfaces:
-            with self.subTest(surface=str(path.relative_to(ROOT))):
-                self.assertNotIn("BuildVersion", path.read_text(),
-                                 "Official release and CI build surfaces must never set BuildVersion")
+        # Scan all workflow and script directories dynamically so newly added
+        # files cannot bypass this guard.
+        violations = self._find_build_version_violations(ROOT)
+        self.assertEqual(violations, [],
+                         "Official release and CI build surfaces must never set BuildVersion")
+        scanned = {p.relative_to(ROOT).as_posix() for p in self._build_version_surfaces(ROOT)}
+        self.assertIn(".github/workflows/ci.yml", scanned)
+        self.assertIn(".github/workflows/release.yml", scanned)
+        self.assertIn(".github/workflows/release-image.yml", scanned)
+        self.assertIn(".github/scripts/image_candidate.py", scanned)
+
+    def test_build_version_guard_catches_new_workflow_or_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / ".github/scripts").mkdir(parents=True)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (root / ".goreleaser.yaml").write_text("version: 2\n", encoding="utf-8")
+            (root / ".github/workflows/future-release.yml").write_text(
+                'run: go build -ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=demo"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(self._find_build_version_violations(root),
+                             [".github/workflows/future-release.yml"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / ".github/scripts").mkdir(parents=True)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (root / ".goreleaser.yaml").write_text("version: 2\n", encoding="utf-8")
+            (root / ".github/scripts/new_publish_helper.py").write_text(
+                'LDFLAGS = "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=demo"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(self._find_build_version_violations(root),
+                             [".github/scripts/new_publish_helper.py"])
 
 
 if __name__ == "__main__":
