@@ -130,6 +130,12 @@ builds continue to use their default linker.
   rehearsal before the real tag. Delete the rc release + tag before promoting
   (GORELEASER_CURRENT_TAG pins the build to the pushed tag either way, but a
   dangling rc release invites confusion).
+- **Demo/canary `BuildVersion` boundary:** `internal/version.BuildVersion` is
+  strictly for unreleased local, demo, or canary builds (`-ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=..."`).
+  Official release builds (`.goreleaser.yaml`, `Dockerfile`, `ci.yml`,
+  `release.yml`, `release-image.yml`) must never set `BuildVersion` so shipped
+  artifacts always report the release-guarded `const Version` verbatim
+  (enforced by `test/release_guard_test.py`).
 - **Release CI gate:** `.github/scripts/release_guard.py` is shared by the binary
   and image workflows. The real tag must resolve locally and remotely to the
   same commit and match that commit's version constant. The latest eligible

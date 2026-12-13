@@ -12,6 +12,14 @@ upgrade notes before replacing a broker.
 
 ## Unreleased
 
+### Build and operational tooling
+
+- Add optional link-time `internal/version.BuildVersion` override
+  (`-ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=..."`)
+  so unreleased demo or canary builds can report a distinct version across CLI,
+  `/`, `/Status`, `/Observe`, and MCP. Official release builds leave
+  `BuildVersion` unset and report the release-guarded `Version` constant verbatim.
+
 ### Remote write and consume pipeline (Turso/libSQL)
 
 - **Behavior change — retry semantics:** confirmed pre-COMMIT contention (for

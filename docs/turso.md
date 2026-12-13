@@ -104,6 +104,17 @@ remaining pool connections. Over `libsql://` (HTTP Hrana):
   `ErrUnavailable` (HTTP `503 unavailable` with `Retry-After: 1`), distinct from
   `ErrOutcomeUnknown` (HTTP `503 outcome_unknown` when a write may have
   committed).
+- **Auto-renew pressure under sustained high RTT:** when measured RTT approaches
+  or exceeds half of the remaining lock duration, managed `Receiver` auto-renew
+  schedules the next renewal immediately (`delay == 0`) to preserve lease
+  ownership. That self-throttles each individual message to at most `1/RTT` and
+  returns to ~1/3-lease pacing as soon as RTT recovers, but throttling is
+  **per-message**: `N` concurrent in-flight messages on a short lease can still
+  generate up to `N/RTT` renewal requests against the single remote writer
+  (partially mitigated by `RenewBatch` coalescing, with no global client-side
+  renewal rate cap). On remote Turso/libSQL deployments, keep `LockDuration`
+  comfortably above peak expected RTT (for example `10–30 s` rather than the
+  `1 s` minimum).
 
 On `libsql://`, a lease is one ordinary
 operation or one complete transaction. Returning the lease discards its logical
