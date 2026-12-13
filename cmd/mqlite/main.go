@@ -55,7 +55,7 @@ import (
 	ver "github.com/mqlitehq/mqlite/internal/version"
 )
 
-const version = ver.Version
+var version = ver.Reported()
 
 // stdoutInvalid is set when the process was started with stdout (fd 1) closed. A consumer
 // like `receive` must then refuse to acknowledge messages whose output can't reach the
