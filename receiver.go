@@ -548,15 +548,23 @@ func (r *Receiver) Run(ctx context.Context, handler func(context.Context, *Messa
 			return done()
 		}
 		// A Peek-Lock response without a message or lease deadline is invalid on
-		// every receive, including the first successful response. A non-zero replay
-		// deadline is not filtered with the client wall clock: a fast clock can make
-		// a broker-valid lease look stale. Replays are fenced by one synchronous
-		// Renew before dispatch, even when continuous auto-renew is disabled.
+		// every receive, including the first successful response. Messages whose
+		// broker-time upper bound has already elapsed are provably expired on the
+		// broker and must never be dispatched (whether auto-renew is on or off)
+		// or allowed to poison still-valid siblings in the same batch. When no
+		// broker clock header was observed, localLockedUntilUpper is zero so
+		// clock-skewed deliveries keep their broker-fenced confirmation path.
 		live := msgs[:0]
 		invalid := 0
+		expired := 0
+		now := time.Now()
 		for _, m := range msgs {
 			if m == nil || m.LockedUntil.IsZero() {
 				invalid++
+				continue
+			}
+			if messageLeaseDefinitelyExpired(m, now) {
+				expired++
 				continue
 			}
 			live = append(live, m)
@@ -564,6 +572,9 @@ func (r *Receiver) Run(ctx context.Context, handler func(context.Context, *Messa
 		msgs = live
 		if invalid > 0 {
 			r.notify(fmt.Errorf("%w: discarded %d invalid peek-lock message(s) without a lease deadline", ErrLockLost, invalid))
+		}
+		for i := 0; i < expired; i++ {
+			r.notify(fmt.Errorf("%w: delivery lease already expired before dispatch", ErrLockLost))
 		}
 		for _, m := range msgs {
 			if m.localLeaseClockUnavailable {
@@ -631,15 +642,23 @@ func initialRenewalStates(m *Message, force bool) (state, attempt renewalState) 
 	return state, attempt
 }
 
+func messageLeaseDefinitelyExpired(m *Message, now time.Time) bool {
+	return m != nil && !m.localLockedUntilUpper.IsZero() && !m.localLockedUntilUpper.After(now)
+}
+
 // prepareInitialRenewals prevents a slow remote writer from consuming an early
 // batch member's lease behind N separately scheduled initial RPCs (MQLITE-183).
-// The earliest original watchdog bounds the one fenced batch; it is never reset
-// after a capability probe or a wait for a preceding legacy confirmation.
+// Each member keeps its own absolute watchdog so one already-expired or
+// short-deadline sibling cannot cancel or poison still-valid batch members:
+// already-past-watchdog items fail closed immediately without joining the RPC,
+// the batch RPC itself uses the latest remaining member watchdog, and each
+// member's result is fenced against its own original watchdog upon completion.
 func (r *Receiver) prepareInitialRenewals(ctx context.Context, messages []*Message, force bool) (map[*Message]*initialRenewalPlan, error) {
 	if !r.cfg.autoRenew && !force {
 		return nil, nil
 	}
-	var pending []*Message
+	now := time.Now()
+	var livePending []*Message
 	plans := make(map[*Message]*initialRenewalPlan)
 	sequences := make(map[int64]bool)
 	for _, m := range messages {
@@ -654,33 +673,44 @@ func (r *Receiver) prepareInitialRenewals(ctx context.Context, messages []*Messa
 		attemptCtx, cancel := initialRenewalAttemptContext(ctx, attempt)
 		deadline, _ := attemptCtx.Deadline()
 		cancel()
-		pending = append(pending, m)
-		plans[m] = &initialRenewalPlan{attemptDeadline: deadline}
+		plan := &initialRenewalPlan{attemptDeadline: deadline}
+		plans[m] = plan
+		if !deadline.After(now) {
+			plan.result = &initialRenewalResult{attemptErr: context.DeadlineExceeded}
+			continue
+		}
+		livePending = append(livePending, m)
 	}
-	if len(pending) < 2 {
-		return nil, nil
+	if len(livePending) < 2 {
+		if len(livePending) == 1 {
+			delete(plans, livePending[0])
+		}
+		if len(plans) == 0 {
+			return nil, nil
+		}
+		return plans, nil
 	}
-	sort.SliceStable(pending, func(i, j int) bool {
-		return plans[pending[i]].attemptDeadline.Before(plans[pending[j]].attemptDeadline)
+	sort.SliceStable(livePending, func(i, j int) bool {
+		return plans[livePending[i]].attemptDeadline.Before(plans[livePending[j]].attemptDeadline)
 	})
 	var previous <-chan struct{}
-	var earliest time.Time
-	for _, m := range pending {
+	var latest time.Time
+	for _, m := range livePending {
 		plan := plans[m]
 		plan.previous, plan.done = previous, make(chan struct{})
 		previous = plan.done
-		if earliest.IsZero() || plan.attemptDeadline.Before(earliest) {
-			earliest = plan.attemptDeadline
+		if latest.IsZero() || plan.attemptDeadline.After(latest) {
+			latest = plan.attemptDeadline
 		}
 	}
 	source, supported := r.src.(initialBatchRenewer)
 	r.renewCapabilityMu.Lock()
 	unsupported := r.deadlineRenewUnsupported
 	r.renewCapabilityMu.Unlock()
-	if !supported || unsupported || len(pending) > MaxRenewBatch {
+	if !supported || unsupported || len(livePending) > MaxRenewBatch {
 		return plans, nil
 	}
-	attemptCtx, cancel := context.WithDeadline(ctx, earliest)
+	attemptCtx, cancel := context.WithDeadline(ctx, latest)
 	defer cancel()
 	type outcome struct {
 		results []initialRenewalResult
@@ -694,13 +724,14 @@ func (r *Receiver) prepareInitialRenewals(ctx context.Context, messages []*Messa
 				returned <- outcome{err: fmt.Errorf("%w: initial batch renewal terminated without a result", ErrLockLost)}
 			}
 		}()
-		results, err := source.renewInitialBatch(attemptCtx, r.queue, pending)
+		results, err := source.renewInitialBatch(attemptCtx, r.queue, livePending)
 		finished = true
 		returned <- outcome{results: results, err: err}
 	}()
 	// A cooperative transport observes attemptCtx. Always join it, including a
 	// custom transport's Goexit; never leave an initial RPC behind on Run cancel.
 	result := <-returned
+	completedAt := time.Now()
 	// Match the original initial fence: a caller cancellation that already won
 	// cannot be overwritten by a late routing or authorization response.
 	if ctx.Err() != nil {
@@ -719,7 +750,7 @@ func (r *Receiver) prepareInitialRenewals(ctx context.Context, messages []*Messa
 	if result.err != nil && !retryableManagedError(result.err) && isPermanent(result.err) {
 		return nil, result.err
 	}
-	if result.err == nil && len(result.results) != len(pending) {
+	if result.err == nil && len(result.results) != len(livePending) {
 		result.err = fmt.Errorf("%w: initial batch renewal returned an invalid result count", ErrLockLost)
 	}
 	if result.err == nil {
@@ -729,11 +760,15 @@ func (r *Receiver) prepareInitialRenewals(ctx context.Context, messages []*Messa
 			}
 		}
 	}
-	for i, m := range pending {
-		item := initialRenewalResult{err: result.err, attemptErr: attemptErr}
+	for i, m := range livePending {
+		itemAttemptErr := attemptErr
+		if itemAttemptErr == nil && !plans[m].attemptDeadline.After(completedAt) {
+			itemAttemptErr = context.DeadlineExceeded
+		}
+		item := initialRenewalResult{err: result.err, attemptErr: itemAttemptErr}
 		if result.err == nil {
 			item = result.results[i]
-			item.attemptErr = attemptErr
+			item.attemptErr = itemAttemptErr
 		}
 		plans[m].result = &item
 	}
@@ -755,6 +790,7 @@ func (r *Receiver) process(ctx context.Context, m *Message, handler func(context
 	var renewDone, stopHandlingRenew chan struct{}
 	var renewal renewalOutcome
 	var state renewalState
+	initialConfirmed := false
 	if r.cfg.autoRenew || forceInitialRenewal {
 		renewCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -771,6 +807,7 @@ func (r *Receiver) process(ctx context.Context, m *Message, handler func(context
 				cancel()
 				return
 			}
+			initialConfirmed = true
 			// A custom transport can return a successful response after its request
 			// context was canceled. The lease may be confirmed, but Run has already
 			// stopped, so do not turn that late acknowledgement into a new dispatch.
@@ -782,6 +819,11 @@ func (r *Receiver) process(ctx context.Context, m *Message, handler func(context
 		// Only confirmation is ordered; the previous handler can run while the
 		// following legacy confirmation is pending.
 		plan.release()
+		if !initialConfirmed && messageLeaseDefinitelyExpired(m, time.Now()) {
+			cancel()
+			r.loseRenewal(cancelHandler, fmt.Errorf("%w: delivery lease already expired before dispatch", ErrLockLost))
+			return
+		}
 		if r.cfg.autoRenew {
 			cancelRenew = cancel
 			renewWG.Add(1)
@@ -818,6 +860,11 @@ func (r *Receiver) process(ctx context.Context, m *Message, handler func(context
 	// below, but they do run defers. Keep the total-inflight token held until a
 	// renewal has been canceled and joined on every exit path.
 	defer stopRenew()
+
+	if !initialConfirmed && messageLeaseDefinitelyExpired(m, time.Now()) {
+		r.loseRenewal(cancelHandler, fmt.Errorf("%w: delivery lease already expired before dispatch", ErrLockLost))
+		return
+	}
 
 	herr := handler(handlerCtx, m)
 	// Handler concurrency is independent from renewal shutdown and settlement.

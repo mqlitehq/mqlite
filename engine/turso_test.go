@@ -1389,9 +1389,22 @@ func TestTursoBatchSettle(t *testing.T) {
 	if _, err := e.Send(ctx, q, seed...); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	msgs, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: n})
-	if err != nil || len(msgs) != n {
-		t.Fatalf("receive: got %d (err %v)", len(msgs), err)
+	// Remote PeekLock Receive uses a bounded fast batch (<= 16 per round trip),
+	// so collect all n locked messages across bounded rounds to exercise a
+	// 32-item RenewBatch and CompleteBatch remotely.
+	var msgs []*Message
+	for len(msgs) < n {
+		chunk, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: n - len(msgs)})
+		if err != nil {
+			t.Fatalf("receive (have %d/%d): %v", len(msgs), n, err)
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		msgs = append(msgs, chunk...)
+	}
+	if len(msgs) != n {
+		t.Fatalf("receive: got %d, want %d", len(msgs), n)
 	}
 
 	items := make([]SettleItem, 0, n+1)

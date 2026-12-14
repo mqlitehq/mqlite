@@ -5628,6 +5628,61 @@ type sqliteHranaSession struct {
 
 type sqliteHranaStats struct {
 	Requests, Statements, Begins, Commits, Rollbacks, MessageInserts, Batches, Busy int
+	InteractiveBegins                                                               int
+	ReadRequests, WriteRequests, ProbeRequests, MaxWriteOpsPerReq                   int
+}
+
+func sqliteHranaClassifyPipeline(reqs []sqliteHranaRequest) (isWrite, isProbe, hasInteractiveBegin bool, writeOps int) {
+	classifySQL := func(sqlText string) (stmtWrite, stmtProbe, stmtBegin bool) {
+		up := strings.ToUpper(strings.Join(strings.Fields(sqlText), " "))
+		if up == "BEGIN" {
+			return true, false, true
+		}
+		if strings.HasPrefix(up, "INSERT") || strings.HasPrefix(up, "UPDATE") ||
+			strings.HasPrefix(up, "DELETE") || strings.HasPrefix(up, "COMMIT") ||
+			strings.HasPrefix(up, "ROLLBACK") || strings.HasPrefix(up, "CREATE") ||
+			strings.HasPrefix(up, "DROP") || strings.HasPrefix(up, "ALTER") ||
+			strings.HasPrefix(up, "REPLACE") {
+			return true, false, false
+		}
+		if strings.Contains(sqlText, "FROM queues q") && strings.Contains(sqlText, "m.state='active'") {
+			return false, true, false
+		}
+		return false, false, false
+	}
+	for _, r := range reqs {
+		switch r.Type {
+		case "execute":
+			w, p, b := classifySQL(r.Stmt.SQL)
+			if w {
+				isWrite = true
+				writeOps++
+			} else if p {
+				isProbe = true
+			}
+			if b {
+				hasInteractiveBegin = true
+			}
+		case "batch":
+			batchWrite := false
+			for _, st := range r.Batch.Steps {
+				w, p, _ := classifySQL(st.Stmt.SQL)
+				if w {
+					batchWrite = true
+				} else if p {
+					isProbe = true
+				}
+			}
+			if batchWrite {
+				isWrite = true
+				writeOps++
+			}
+		}
+	}
+	if isWrite {
+		isProbe = false
+	}
+	return isWrite, isProbe, hasInteractiveBegin, writeOps
 }
 
 type sqliteHranaValue struct {
@@ -5774,8 +5829,23 @@ func (f *sqliteHranaFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid loopback protocol request", http.StatusBadRequest)
 		return
 	}
+	isWriteReq, isProbeReq, hasInteractiveBegin, writeOps := sqliteHranaClassifyPipeline(pipeline.Requests)
 	f.mu.Lock()
 	f.stats.Requests++
+	if hasInteractiveBegin {
+		f.stats.InteractiveBegins++
+	}
+	if isWriteReq {
+		f.stats.WriteRequests++
+		if writeOps > f.stats.MaxWriteOpsPerReq {
+			f.stats.MaxWriteOpsPerReq = writeOps
+		}
+	} else {
+		f.stats.ReadRequests++
+		if isProbeReq {
+			f.stats.ProbeRequests++
+		}
+	}
 	f.mu.Unlock()
 	if delay := time.Duration(f.delay.Load()); delay > 0 {
 		timer := time.NewTimer(delay)
@@ -7927,6 +7997,12 @@ func TestRemoteWriteGroupPipelineBatchesConcurrentSends(t *testing.T) {
 
 	// Simulate realistic 200ms WAN RTT to Turso.
 	f.delay.Store(int64(200 * time.Millisecond))
+	// Reset peak write-ops tracking right before the measured burst so we prove
+	// the burst itself coalesced into multi-op pipeline POSTs.
+	f.mu.Lock()
+	f.stats.MaxWriteOpsPerReq = 0
+	f.mu.Unlock()
+	poolBefore := e.db.sql.Stats()
 	before := f.snapshot()
 	start := time.Now()
 
@@ -7979,6 +8055,7 @@ func TestRemoteWriteGroupPipelineBatchesConcurrentSends(t *testing.T) {
 	wg.Wait()
 	elapsed := time.Since(start)
 	afterSend := f.snapshot()
+	poolAfter := e.db.sql.Stats()
 	close(errs)
 	close(seqs)
 
@@ -7995,22 +8072,39 @@ func TestRemoteWriteGroupPipelineBatchesConcurrentSends(t *testing.T) {
 	if len(seenSeqs) != totalN {
 		t.Fatalf("got %d seqs, want %d", len(seenSeqs), totalN)
 	}
+	deltaReqs := afterSend.Requests - before.Requests
+	deltaWriteReqs := afterSend.WriteRequests - before.WriteRequests
+	deltaReadReqs := afterSend.ReadRequests - before.ReadRequests
+	deltaInserts := afterSend.MessageInserts - before.MessageInserts
+	deltaBegins := afterSend.Begins - before.Begins
+	deltaBusy := afterSend.Busy - before.Busy
+	deltaRollbacks := afterSend.Rollbacks - before.Rollbacks
+	poolWaitCount := poolAfter.WaitCount - poolBefore.WaitCount
+	poolWaitDur := poolAfter.WaitDuration - poolBefore.WaitDuration
+	diag := fmt.Sprintf("elapsed=%v total_http=%d write_http=%d read_http=%d max_write_ops=%d inserts=%d begins=%d busy=%d rollbacks=%d pool_waits=%d pool_wait_dur=%v",
+		elapsed, deltaReqs, deltaWriteReqs, deltaReadReqs, afterSend.MaxWriteOpsPerReq,
+		deltaInserts, deltaBegins, deltaBusy, deltaRollbacks, poolWaitCount, poolWaitDur)
+
 	// Caller 1 takes 1 RTT immediately; the remaining 17 coalesce into 1 pipeline
-	// POST (at most 2 pipeline groups if scheduling splits them). Even allowing
-	// concurrent background read probes, write statements must stay batched and
-	// wall time must be orders of magnitude below 18*200ms = 3.6s.
-	if afterSend.Busy != before.Busy || afterSend.Rollbacks != before.Rollbacks {
-		t.Fatalf("pipelined burst hit busy=%d rollbacks=%d", afterSend.Busy-before.Busy, afterSend.Rollbacks-before.Rollbacks)
+	// POST (at most 3-4 write POSTs even under scheduler jitter). Assert both
+	// coalescing structure (write POST count & merged batch size) and the 1.5s
+	// latency budget separately so slow-host scheduling vs regression is obvious.
+	if deltaBusy != 0 || deltaRollbacks != 0 {
+		t.Fatalf("pipelined burst hit contention: %s", diag)
 	}
-	if afterSend.Begins != before.Begins {
-		t.Fatalf("warm pipelined burst opened %d interactive transactions, want 0", afterSend.Begins-before.Begins)
+	if deltaBegins != 0 {
+		t.Fatalf("warm pipelined burst opened %d interactive transactions, want 0 (%s)", deltaBegins, diag)
+	}
+	if deltaWriteReqs > 4 {
+		t.Fatalf("18 concurrent sends issued %d write HTTP POSTs, want <= 4 (coalescing regressed; %s)", deltaWriteReqs, diag)
+	}
+	if afterSend.MaxWriteOpsPerReq < 2 {
+		t.Fatalf("18 concurrent sends max merged write ops per POST = %d, want >= 2 (%s)", afterSend.MaxWriteOpsPerReq, diag)
 	}
 	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("18 concurrent sends at 200ms RTT took %v, want <= 1.5s (expected ~2 RTTs / ~400ms)", elapsed)
+		t.Fatalf("18 concurrent sends at 200ms RTT took %v, want <= 1.5s (expected ~2 RTTs / ~400ms; %s)", elapsed, diag)
 	}
-	t.Logf("18 concurrent sends @200ms RTT completed in %v (HTTP reqs=%d, inserts=%d, begins=%d, busy=%d)",
-		elapsed, afterSend.Requests-before.Requests, afterSend.MessageInserts-before.MessageInserts,
-		afterSend.Begins-before.Begins, afterSend.Busy-before.Busy)
+	t.Logf("18 concurrent sends @200ms RTT: %s", diag)
 
 	// Drain and verify every single message identity without artificial delay.
 	f.delay.Store(0)

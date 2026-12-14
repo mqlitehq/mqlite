@@ -142,6 +142,7 @@ type Client struct {
 
 type serverTimeObservation struct {
 	localAt     time.Time
+	serverLower time.Time
 	serverUpper time.Time
 	responseRTT time.Duration
 	coarseClock bool
@@ -272,7 +273,7 @@ func observeServerTime(header http.Header, started, received time.Time) serverTi
 		return serverTimeObservation{localAt: received, responseRTT: roundTrip}
 	}
 	return serverTimeObservation{
-		localAt: received, serverUpper: serverUpper, responseRTT: roundTrip, coarseClock: coarseClock,
+		localAt: received, serverLower: serverLower, serverUpper: serverUpper, responseRTT: roundTrip, coarseClock: coarseClock,
 	}
 }
 
@@ -313,6 +314,24 @@ func (o serverTimeObservation) localLeaseDeadline(deadline time.Time) (time.Time
 	}
 	serverUpper := o.serverUpper.Add(elapsed)
 	return now.Add(deadline.Sub(serverUpper)), true
+}
+
+// localLeaseUpperBound maps a broker-wall deadline onto the local monotonic
+// timeline using only the broker's timestamp lower bound plus local monotonic
+// age since receipt (charging zero return-leg uncertainty). Once this instant
+// has passed, broker_now >= deadline is guaranteed regardless of client wall
+// clock skew or long-poll wait duration.
+func (o serverTimeObservation) localLeaseUpperBound(deadline time.Time) (time.Time, bool) {
+	if deadline.IsZero() || o.localAt.IsZero() || o.serverLower.IsZero() {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	elapsed := now.Sub(o.localAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	serverLower := o.serverLower.Add(elapsed)
+	return now.Add(deadline.Sub(serverLower)), true
 }
 
 func (c *Client) post(ctx context.Context, path string, reqBody, respOut any) error {
@@ -521,6 +540,7 @@ func outToWire(m OutMessage) wire.Message {
 func (c *Client) wireToMessage(queue string, wm wire.Message, observation serverTimeObservation) *Message {
 	lockedUntil := msToTime(wm.LockedUntilMs)
 	localLockedUntil, _ := observation.localLeaseDeadline(lockedUntil)
+	localLockedUntilUpper, _ := observation.localLeaseUpperBound(lockedUntil)
 	return &Message{
 		SequenceNumber:             wm.SeqNumber,
 		Body:                       wm.Body,
@@ -535,6 +555,7 @@ func (c *Client) wireToMessage(queue string, wm wire.Message, observation server
 		EnqueuedAt:                 msToTime(wm.EnqueuedAtMs),
 		LockedUntil:                lockedUntil,
 		localLockedUntil:           localLockedUntil,
+		localLockedUntilUpper:      localLockedUntilUpper,
 		localLeaseResponseRTT:      observation.responseRTT,
 		localLeaseCoarseClock:      observation.coarseClock,
 		localLeaseClockUnavailable: observation.serverUpper.IsZero(),

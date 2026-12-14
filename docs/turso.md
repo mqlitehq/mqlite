@@ -1,10 +1,15 @@
 # Turso / libSQL: concurrency & embedded replicas (MQLITE-4)
 
-This guide covers released v0.4.3 behavior and follows `main` for later
-documentation corrections. Use the [v0.4.3 Turso guide](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/turso.md)
-for the exact release snapshot. For an installed
-v0.4.2 release, use the [Turso guide at that tag](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/turso.md);
-see [CHANGELOG.md](../CHANGELOG.md) for version-specific behavior changes.
+This guide on `main` covers released v0.4.3 behavior **plus unreleased `main`
+remote pipeline changes** (four-tier write admission, `503 unavailable` /
+`ErrUnavailable` classification, 1-RTT fast paths, write-group coalescing,
+bounded remote Peek-Lock batching, and per-member expired-lease isolation in
+the managed Go `Receiver`). Use the
+[v0.4.3 Turso guide](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/turso.md)
+for the exact v0.4.3 release snapshot, or the
+[v0.4.2 Turso guide](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/turso.md)
+for v0.4.2; see [CHANGELOG.md](../CHANGELOG.md) for what is released versus
+unreleased on `main`.
 
 MQLite runs the same engine on a local SQLite file or a remote
 [Turso](https://turso.tech)/libSQL database — set `MQLITE_DB=libsql://<db>.turso.io`
@@ -63,18 +68,19 @@ database. What differs between storage modes is the connection pool:
 
 A small remote pool is safe within that one MQLite process because the Turso
 primary serializes writes across its connections; this does not make two brokers
-or embedded `Engine` instances safe. Inside one remote `Engine`, mutations are
-admitted through a four-tier bounded single-writer FIFO (`renew > urgent >
-normal > background`, default waiter cap `1024`) so concurrent callers do not
-collide with each other on `SQLITE_BUSY` across HTTP round trips while ordinary
-read snapshots (`Peek`, `Stats`, `Observe`, `ListSubscriptionsWithOptions`, and
-read-only empty-queue/maintenance probes) stay off the write queue on the
-remaining pool connections. Over `libsql://` (HTTP Hrana):
+or embedded `Engine` instances safe. On `main` (unreleased; not in v0.4.3),
+mutations inside one remote `Engine` are admitted through a four-tier bounded
+single-writer FIFO (`renew > urgent > normal > background`, default waiter cap
+`1024`) so concurrent callers do not collide with each other on `SQLITE_BUSY`
+across HTTP round trips while ordinary read snapshots (`Peek`, `Stats`,
+`Observe`, `ListSubscriptionsWithOptions`, and read-only empty-queue/maintenance
+probes) stay off the write queue on the remaining pool connections. Over
+`libsql://` (HTTP Hrana) on `main`:
 
 - **Idle maintenance and empty `Receive` polls** (including managed `Receiver`
-  polls with `AttemptID`) run an indexed read-only `EXISTS` probe first and
+  polls with `AttemptID`) run an indexed read-only storage probe first and
   acquire no write permit when nothing is due or claimable.
-- **Single-operation 1-RTT fast paths** execute fenced single-statement
+- **Single-operation 1-RTT write fast paths** execute fenced single-statement
   `INSERT ... SELECT ... RETURNING` for direct-queue and topic `SendOne` /
   `Schedule` (covering single- and multi-subscription fan-out up to `32` active
   subscriptions with non-time-dependent filters, per-subscription TTL ceilings,
@@ -84,14 +90,28 @@ remaining pool connections. Over `libsql://` (HTTP Hrana):
   `dedup_window_ms > 0` sends and `Complete`, and 1-RTT fenced
   `UPDATE ... RETURNING` for single-message `PeekLock` claims; any cached
   metadata or roster drift returns zero rows and falls back cleanly to `inTx`.
-- **Batch Peek-Lock `Receive`** (with or without `receive_attempt_id`) claims up
-  to **16** messages in one round trip. A request for more than 16
-  (`max_messages` allows 256), or a response-size budget below 16 messages, is
-  served by the interactive transaction path with several round trips. Over a
-  high-latency link and a short lock duration, the first messages of such a batch
-  can lose part of their lease before the response arrives. Keep managed
-  `Receiver` concurrency (the effective prefetch is clamped to it) at 16 or
-  below per Receiver on remote storage, or run several Receivers.
+- **Bounded remote Peek-Lock batch `Receive`** (with or without
+  `receive_attempt_id`, both send-first and parked notification wakeups):
+  keep the client RPC, storage read probe, storage write batch, and wake branch
+  distinct:
+  - One client `Receive` request for `max_messages == 1` (or `strict_fifo`)
+    waking from a local notification attempts the 1-RTT storage write directly
+    without an extra read probe; if another consumer won the message, it probes
+    the read pool and re-parks without opening a write transaction.
+  - One client `Receive` request for `max_messages >= 2` (whether send-first or
+    waking from a notification) runs one read-only storage probe to count
+    claimable active messages and check any live `receive_attempt_id`, followed
+    by one transactional Hrana write batch claiming up to `min(max_messages,
+    active_count, 16)` messages (within the worst-case response-size budget) in
+    a single storage write round trip — at most two storage round trips total
+    after wakeup.
+  - Requests with `max_messages > 16` (`max_messages` allows up to 256) return
+    at most 16 messages per remote Peek-Lock round trip instead of falling back
+    to an `O(max * RTT)` interactive transaction that stalls the remote writer
+    and can expire early leases before returning; callers loop for remaining
+    messages. Only a lowered response-size budget too small for two worst-case
+    messages, a `ReceiveAndDelete` call, or an existing `receive_attempt_id`
+    replay uses the transactional path.
 - **Pending write-group coalescing** merges compatible queued `RenewBatch` calls
   and queued fenced `SendOne` / `Schedule` calls — including direct queues,
   single/multi-subscription topic fan-out, and dedup-enabled sends — as
@@ -100,21 +120,26 @@ remaining pool connections. Over `libsql://` (HTTP Hrana):
   per-caller error, dedup-conflict, and cancellation isolation. Within the
   bounded pipeline window, remote send latency and write round trips stay
   sub-linear with concurrency rather than scaling as `O(N * RTT)`.
-- **Backpressure and confirmed pre-COMMIT contention** surface as
-  `ErrUnavailable` (HTTP `503 unavailable` with `Retry-After: 1`), distinct from
-  `ErrOutcomeUnknown` (HTTP `503 outcome_unknown` when a write may have
-  committed).
-- **Auto-renew pressure under sustained high RTT:** when measured RTT approaches
-  or exceeds half of the remaining lock duration, managed `Receiver` auto-renew
-  schedules the next renewal immediately (`delay == 0`) to preserve lease
-  ownership. That self-throttles each individual message to at most `1/RTT` and
-  returns to ~1/3-lease pacing as soon as RTT recovers, but throttling is
-  **per-message**: `N` concurrent in-flight messages on a short lease can still
-  generate up to `N/RTT` renewal requests against the single remote writer
-  (partially mitigated by `RenewBatch` coalescing, with no global client-side
-  renewal rate cap). On remote Turso/libSQL deployments, keep `LockDuration`
-  comfortably above peak expected RTT (for example `10–30 s` rather than the
-  `1 s` minimum).
+- **Backpressure and confirmed pre-COMMIT contention** (`main`, unreleased)
+  surface as `ErrUnavailable` (HTTP `503 unavailable` with `Retry-After: 1`),
+  distinct from `ErrOutcomeUnknown` (HTTP `503 outcome_unknown` when a write may
+  have committed).
+- **Auto-renew pressure and final-attempt expiry under sustained high RTT:**
+  when measured RTT approaches or exceeds half of the remaining lock duration,
+  managed `Receiver` auto-renew schedules the next renewal immediately
+  (`delay == 0`) to preserve lease ownership. That self-throttles each
+  individual message to at most `1/RTT` and returns to ~1/3-lease pacing as soon
+  as RTT recovers, but throttling is **per-message**: `N` concurrent in-flight
+  messages on a short lease can still generate up to `N/RTT` renewal requests
+  against the single remote writer (partially mitigated by `RenewBatch`
+  coalescing, with no global client-side renewal rate cap). If a delivery's
+  lease expires in transit or before handler dispatch / initial confirmation
+  completes, the managed `Receiver` drops that expired member rather than
+  running the handler with an expired lock; on a queue with `MaxDeliveryCount=1`
+  (or on a message's final delivery attempt), that expired attempt can therefore
+  move to the DLQ without executing the handler. On remote Turso/libSQL
+  deployments, keep `LockDuration` comfortably above peak expected RTT (for
+  example `10–30 s` rather than the `1 s` minimum).
 
 On `libsql://`, a lease is one ordinary
 operation or one complete transaction. Returning the lease discards its logical

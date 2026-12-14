@@ -27,9 +27,13 @@ type Message struct {
 	lockToken string
 	s         settler
 	// localLockedUntil is the broker deadline mapped onto this process's
-	// monotonic clock from an HTTP server-time observation. It remains private:
-	// callers still receive the protocol's absolute LockedUntil value.
+	// monotonic clock from an HTTP server-time observation (conservative lower
+	// bound charging network uncertainty). localLockedUntilUpper is the
+	// monotonic upper bound derived strictly from the broker's timestamp lower
+	// bound (zero when no broker clock header was observed); once passed, the
+	// broker lease is provably expired regardless of client clock skew.
 	localLockedUntil           time.Time
+	localLockedUntilUpper      time.Time
 	localLeaseResponseRTT      time.Duration
 	localLeaseCoarseClock      bool
 	localLeaseClockUnavailable bool
