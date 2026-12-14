@@ -445,11 +445,13 @@ is terminal. Renew and settlement use separate retry policies.
   Receive-and-Delete replays its tokenless saved response).
   On a remote Turso/libSQL broker (`main`, unreleased), Peek-Lock `Receive` uses
   a bounded fast path of up to 16 messages per storage write round trip (with
-  one read-only probe first for batch or send-first calls, and direct 1-RTT
-  writes for single-message / `strict_fifo` notification wakes); requests with
-  `max_messages > 16` return at most 16 messages per round trip rather than
-  falling back to a multi-round-trip interactive claim loop (see
-  [turso.md](turso.md)).
+  one read-only probe first for batch, send-first, or `receive_attempt_id`
+  retry calls, and direct 1-RTT writes for single-message / `strict_fifo`
+  notification wakes). Both fresh claims and retries whose previous saved
+  attempt became partially or fully invalidated return at most 16 messages per
+  round trip rather than falling back to a multi-round-trip interactive claim
+  loop; valid live `receive_attempt_id` retries replay their saved tokens in
+  place without claiming new messages (see [turso.md](turso.md)).
 - **Response** `ReceiveResponse`: `messages` ([Message]) — each carries a
   `lock_token` to settle with (peek-lock mode).
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 type attemptLookupState uint8
@@ -46,16 +47,33 @@ type storedReceiveLease struct {
 // a client retrying a Receive whose response was lost replays the same still-owned
 // batch, and can never receive a stale lock after recovery or lease expiry.
 func (e *Engine) claimRound(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string) ([]*Message, error) {
+	msgs, _, _, err := e.claimRoundInternal(ctx, q, max, mode, attemptID, false)
+	return msgs, err
+}
+
+func (e *Engine) claimRoundRemote(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string) ([]*Message, bool, queueRow, error) {
+	deferReclaim := e.db.isRemoteHTTP() && mode == PeekLock && max > 1 && utf8.ValidString(attemptID) && e.maxFastBatchByBudget() >= 2
+	return e.claimRoundInternal(ctx, q, max, mode, attemptID, deferReclaim)
+}
+
+func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string, deferRemoteReclaim bool) ([]*Message, bool, queueRow, error) {
 	if attemptID == "" {
-		return e.claimUpTo(ctx, q, max, mode)
+		msgs, err := e.claimUpTo(ctx, q, max, mode)
+		return msgs, false, q, err
 	}
-	var out []*Message
+	var (
+		out          []*Message
+		staleCleared bool
+		refreshed    = q
+	)
 	err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
 		// A remote transaction callback may be replayed after a definite failed
 		// statement or commit. Never retain output or refreshed metadata from a
 		// previous transaction attempt.
 		out = nil
+		staleCleared = false
 		current := q
+		refreshed = q
 		claimNow := e.now()
 		first, err := e.claimFirstTx(ctx, tx, current, attemptID, claimNow)
 		if err != nil {
@@ -63,7 +81,13 @@ func (e *Engine) claimRound(ctx context.Context, q queueRow, max int, mode Recei
 		}
 		var msgs []*Message
 		if first != nil {
-			msgs, err = e.claimUpToLiveTxFrom(ctx, tx, current, max, mode, first)
+			limit := max
+			if deferRemoteReclaim {
+				// Avoid O(max * RTT) sequential claimOneTx round trips if a
+				// remote fallback races past an expiring attempt record.
+				limit = 1
+			}
+			msgs, err = e.claimUpToLiveTxFrom(ctx, tx, current, limit, mode, first)
 		} else {
 			// The fenced UPDATE returning zero can mean replay, stale cached
 			// configuration, an empty queue, or a deleted/expired queue. Classify
@@ -73,6 +97,7 @@ func (e *Engine) claimRound(ctx context.Context, q queueRow, max int, mode Recei
 			if err != nil {
 				return err
 			}
+			refreshed = current
 			if err := queueLiveAt(current, e.now()); err != nil {
 				return err
 			}
@@ -87,13 +112,25 @@ func (e *Engine) claimRound(ctx context.Context, q queueRow, max int, mode Recei
 				out = replay
 				return nil
 			}
-			// A stale lease-bearing attempt is removed in this transaction. Claim
-			// immediately with the same attempt ID instead of returning an empty
-			// response that could be mistaken for a definite replay result.
+			// A stale lease-bearing attempt is removed in this transaction. On a
+			// remote HTTP backend with batch PeekLock, commit only the stale-row
+			// deletion and let the caller re-enter the bounded 1-RTT fast claim
+			// path instead of running an O(max * RTT) interactive claim loop.
+			if state == attemptInvalidated && deferRemoteReclaim {
+				staleCleared = true
+				return nil
+			}
+			// Otherwise claim immediately with the same attempt ID instead of
+			// returning an empty response that could be mistaken for a definite
+			// replay result.
 			if state == attemptMissing && claimConfigEqual(q, current) {
 				return nil
 			}
-			msgs, err = e.claimUpToLiveTx(ctx, tx, current, max, mode)
+			limit := max
+			if deferRemoteReclaim {
+				limit = 1
+			}
+			msgs, err = e.claimUpToLiveTx(ctx, tx, current, limit, mode)
 		}
 		if err != nil {
 			return err
@@ -119,9 +156,9 @@ func (e *Engine) claimRound(ctx context.Context, q queueRow, max int, mode Recei
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, q, err
 	}
-	return out, nil
+	return out, staleCleared, refreshed, nil
 }
 
 // claimConfigEqual compares only metadata consumed by the claim statement. A
