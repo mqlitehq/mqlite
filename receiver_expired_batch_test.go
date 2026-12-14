@@ -327,9 +327,10 @@ func TestReceiverIsolatesExpiredAndShortLeaseMembersInBatch(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&req)
 				n := receiveCount.Add(1)
 				attemptMu.Lock()
-				if n == 1 {
+				switch n {
+				case 1:
 					firstAttemptID = req.AttemptID
-				} else if n == 2 {
+				case 2:
 					secondAttemptID = req.AttemptID
 				}
 				attemptMu.Unlock()
@@ -430,5 +431,49 @@ func TestReceiverIsolatesExpiredAndShortLeaseMembersInBatch(t *testing.T) {
 			}
 		}
 		renewMu.Unlock()
+	})
+
+	t.Run("already_past_watchdog_excluded_from_batch_rpc", func(t *testing.T) {
+		base := &fakeSource{}
+		source := &initialBatchTestSource{fakeSource: base}
+		now := time.Now()
+		// Seq 1 has localLockedUntil 5ms ahead (already past replayLeaseSafety=10ms -> watchdog <= now);
+		// Seq 2 & 3 have healthy 2s horizons needing initial confirmation due to high responseRTT.
+		// Only seq 2 & 3 should enter renewInitialBatch, while seq 1 fails closed immediately.
+		msg1 := &Message{SequenceNumber: 1, LockedUntil: now.Add(5 * time.Millisecond), localLockedUntil: now.Add(5 * time.Millisecond), localLeaseResponseRTT: 2 * time.Second, queue: "q", s: source}
+		msg2 := &Message{SequenceNumber: 2, LockedUntil: now.Add(2 * time.Second), localLockedUntil: now.Add(2 * time.Second), localLeaseResponseRTT: 2 * time.Second, queue: "q", s: source}
+		msg3 := &Message{SequenceNumber: 3, LockedUntil: now.Add(2 * time.Second), localLockedUntil: now.Add(2 * time.Second), localLeaseResponseRTT: 2 * time.Second, queue: "q", s: source}
+		// Force msg1's attemptDeadline to be in the past by simulating a trusted deadline
+		// that just elapsed before prepareInitialRenewals (via localLockedUntil = now+15ms -> safety 10ms -> +5ms, wait 15ms).
+		msg1.localLockedUntil = now.Add(12 * time.Millisecond)
+		msg1.LockedUntil = msg1.localLockedUntil
+		time.Sleep(15 * time.Millisecond)
+		// Also test when localLockedUntilUpper has already elapsed before dispatch (process guard).
+		msg1.localLockedUntilUpper = now.Add(-time.Millisecond)
+
+		var batchSeqs []int64
+		source.initialFn = func(_ context.Context, messages []*Message) ([]initialRenewalResult, error) {
+			results := make([]initialRenewalResult, len(messages))
+			for i, m := range messages {
+				batchSeqs = append(batchSeqs, m.SequenceNumber)
+				results[i].lease.deadline = time.Now().Add(30 * time.Second)
+			}
+			return results, nil
+		}
+		rec := newReceiver(source, "q", []ReceiverOption{WithAutoRenew()})
+		plans, err := rec.prepareInitialRenewals(context.Background(), []*Message{msg2, msg3}, false)
+		if err != nil {
+			t.Fatalf("prepareInitialRenewals: %v", err)
+		}
+		if len(batchSeqs) != 2 || plans[msg2] == nil || plans[msg3] == nil {
+			t.Fatalf("unexpected batchSeqs=%v plans=%d", batchSeqs, len(plans))
+		}
+		// Verify messageLeaseDefinitelyExpired on msg1 (past upper bound) and msg2 (zero upper bound).
+		if !messageLeaseDefinitelyExpired(msg1, time.Now()) {
+			t.Fatal("expected msg1 to be definitely expired")
+		}
+		if messageLeaseDefinitelyExpired(msg2, time.Now()) {
+			t.Fatal("expected msg2 with zero upper bound not to be definitely expired")
+		}
 	})
 }

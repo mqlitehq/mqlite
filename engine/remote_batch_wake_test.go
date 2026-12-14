@@ -66,8 +66,10 @@ func TestRemoteParkedBatchWakeMatrix(t *testing.T) {
 	}
 
 	for _, tc := range cases {
+		tc := tc
 		name := fmt.Sprintf("max=%d/park=%v/attempt=%v", tc.max, tc.park, tc.withID)
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 
@@ -251,6 +253,7 @@ func TestRemoteParkedBatchWakeMatrix(t *testing.T) {
 // the remote parked batch Receive path with AttemptID.
 func TestRemoteParkedBatchWakeEdgeCases(t *testing.T) {
 	t.Run("same_queue_contention", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
@@ -314,6 +317,7 @@ func TestRemoteParkedBatchWakeEdgeCases(t *testing.T) {
 	})
 
 	t.Run("partial_visibility", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
@@ -387,6 +391,7 @@ func TestRemoteParkedBatchWakeEdgeCases(t *testing.T) {
 	})
 
 	t.Run("cancellation_leaves_messages_active", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
@@ -417,6 +422,7 @@ func TestRemoteParkedBatchWakeEdgeCases(t *testing.T) {
 	})
 
 	t.Run("lost_ack_replay_and_restart", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
