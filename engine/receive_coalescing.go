@@ -703,21 +703,22 @@ func (e *Engine) tryFastReceiveRemote(ctx context.Context, q queueRow, count int
 	return e.applyFastReceiveResult(plan, tokens, sr, epoch)
 }
 
-func validateFastAttemptLeases(stored storedReceiveAttempt) (map[int64]storedReceiveLease, bool) {
-	if stored.Mode != PeekLock || len(stored.Leases) == 0 || len(stored.Leases) > maxFastAttemptLeases {
-		return nil, false
+func parseFastAttemptLeases(attemptBlob string) (storedReceiveAttempt, map[int64]storedReceiveLease, bool) {
+	stored, err := decodeStoredReceiveAttempt(attemptBlob)
+	if err != nil || stored.Mode != PeekLock || len(stored.Leases) == 0 || len(stored.Leases) > maxFastAttemptLeases {
+		return storedReceiveAttempt{}, nil, false
 	}
 	expected := make(map[int64]storedReceiveLease, len(stored.Leases))
 	for _, lease := range stored.Leases {
 		if lease.SeqNumber <= 0 || lease.LockToken == "" || lease.LockedUntilMs <= 0 || !utf8.ValidString(lease.LockToken) {
-			return nil, false
+			return storedReceiveAttempt{}, nil, false
 		}
 		if _, dup := expected[lease.SeqNumber]; dup {
-			return nil, false
+			return storedReceiveAttempt{}, nil, false
 		}
 		expected[lease.SeqNumber] = lease
 	}
-	return expected, true
+	return stored, expected, true
 }
 
 func decodeReplayPipelineRow(row []any) (*Message, error) {
@@ -880,11 +881,7 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) || !utf8.ValidString(attemptID) || !utf8.ValidString(attemptBlob) {
 		return nil, false, nil
 	}
-	stored, err := decodeStoredReceiveAttempt(attemptBlob)
-	if err != nil {
-		return nil, false, nil
-	}
-	expectedBySeq, ok := validateFastAttemptLeases(stored)
+	stored, expectedBySeq, ok := parseFastAttemptLeases(attemptBlob)
 	if !ok {
 		return nil, false, nil
 	}
