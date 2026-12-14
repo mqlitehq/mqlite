@@ -109,9 +109,17 @@ probes) stay off the write queue on the remaining pool connections. Over
     at most 16 messages per remote Peek-Lock round trip instead of falling back
     to an `O(max * RTT)` interactive transaction that stalls the remote writer
     and can expire early leases before returning; callers loop for remaining
-    messages. Only a lowered response-size budget too small for two worst-case
-    messages, a `ReceiveAndDelete` call, or an existing `receive_attempt_id`
-    replay uses the transactional path.
+    messages. Existing Peek-Lock `receive_attempt_id` retries also use a single
+    remote write round trip after the read probe: while every saved lease is
+    still validly owned, that round trip replays the exact original tokens and
+    deadlines without claiming new work; once any saved lease expires, settles,
+    or loses ownership, it atomically clears the stale attempt row (leaving any
+    other still-live leases untouched) and claims a fresh bounded batch (up to
+    16) under the same `receive_attempt_id`. Only a lowered response-size budget
+    too small for two worst-case messages, a `ReceiveAndDelete` call, or a
+    legacy/fallback replay uses the interactive transactional path (and any
+    fallback that clears a stale Peek-Lock attempt re-enters the bounded 1-RTT
+    claim path rather than running an `O(max * RTT)` interactive loop).
 - **Pending write-group coalescing** merges compatible queued `RenewBatch` calls
   and queued fenced `SendOne` / `Schedule` calls — including direct queues,
   single/multi-subscription topic fan-out, and dedup-enabled sends — as

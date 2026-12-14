@@ -15,6 +15,8 @@ import (
 const (
 	maxFastBatchClaim       = 16
 	remoteReceiveProbeLimit = maxFastBatchClaim
+	maxFastAttemptLeases    = 32
+	maxFastAttemptBlobBytes = 65536
 
 	maxPendingReceiveGroups = 2
 	maxReceivePipelineItems = 32
@@ -699,6 +701,290 @@ func (e *Engine) tryFastReceiveRemote(ctx context.Context, q queueRow, count int
 		return nil, true, err
 	}
 	return e.applyFastReceiveResult(plan, tokens, sr, epoch)
+}
+
+func validateFastAttemptLeases(stored storedReceiveAttempt) (map[int64]storedReceiveLease, bool) {
+	if stored.Mode != PeekLock || len(stored.Leases) == 0 || len(stored.Leases) > maxFastAttemptLeases {
+		return nil, false
+	}
+	expected := make(map[int64]storedReceiveLease, len(stored.Leases))
+	for _, lease := range stored.Leases {
+		if lease.SeqNumber <= 0 || lease.LockToken == "" || lease.LockedUntilMs <= 0 || !utf8.ValidString(lease.LockToken) {
+			return nil, false
+		}
+		if _, dup := expected[lease.SeqNumber]; dup {
+			return nil, false
+		}
+		expected[lease.SeqNumber] = lease
+	}
+	return expected, true
+}
+
+func decodeReplayPipelineRow(row []any) (*Message, error) {
+	if len(row) != 13 {
+		return nil, unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined replay row width %d", len(row)))
+	}
+	token, tokenValid, tOK := pipelineRowNullableString(row[12])
+	if !tOK || !tokenValid || token == "" {
+		return nil, unknownRemoteWrite(fmt.Errorf("mqlite: invalid pipelined replay lock_token"))
+	}
+	return decodeClaimedPipelineRow(row[:12], token)
+}
+
+func buildAttemptPipelineStmt(q queueRow, count int, attemptID, attemptBlob string, leases []storedReceiveLease, now int64) (libsqlcompat.PipelineStmt, []string, bool) {
+	if q.expiresAtMs > 0 && q.expiresAtMs <= now {
+		return libsqlcompat.PipelineStmt{}, nil, false
+	}
+	lockUntil := queueLockUntil(q, now)
+	tokens := make([]string, count)
+	for i := range tokens {
+		tokens[i] = randToken()
+	}
+
+	leaseCount := len(leases)
+	leaseConds := make([]string, leaseCount)
+	inPlaceholders := make([]string, leaseCount)
+	for i := range leases {
+		leaseConds[i] = `(id=? AND lock_token=?)`
+		inPlaceholders[i] = `?`
+	}
+
+	// Step 1: CAS-delete receive_attempts only if the exact stored response is
+	// still present, cached queue config still matches a live queue, and at
+	// least one stored lease is no longer validly owned at `now`.
+	casDeleteSQL := `DELETE FROM receive_attempts
+		WHERE queue=? AND attempt_id=? AND response=?
+		  AND EXISTS (SELECT 1 FROM queues q
+		               WHERE q.name=? AND q.lifecycle_state='active'
+		                 AND (q.expires_at=0 OR q.expires_at>?)
+		                 AND q.lock_duration_ms=? AND q.ordering_mode=? AND q.expires_at=?)
+		  AND (SELECT COUNT(*) FROM messages
+		        WHERE queue=? AND state='locked' AND locked_until>?
+		          AND (` + strings.Join(leaseConds, " OR ") + `)) < ?`
+	casDeleteArgs := make([]any, 0, 11+2*leaseCount)
+	casDeleteArgs = append(casDeleteArgs,
+		q.name, attemptID, attemptBlob,
+		q.name, now, q.lockDurationMs, string(q.ordering), q.expiresAtMs,
+		q.name, now,
+	)
+	for _, lease := range leases {
+		casDeleteArgs = append(casDeleteArgs, lease.SeqNumber, lease.LockToken)
+	}
+	casDeleteArgs = append(casDeleteArgs, leaseCount)
+
+	// Step 2: If the exact attempt row is still live (i.e. Step 1 did not delete
+	// it because every stored lease is still owned at `now`), reconstruct the
+	// exact original replay response in the same transaction.
+	replaySQL := `SELECT ` + remoteClaimResultColumns + `, lock_token FROM messages
+		WHERE queue=? AND state='locked' AND locked_until>?
+		  AND EXISTS (SELECT 1 FROM queues q
+		               WHERE q.name=? AND q.lifecycle_state='active'
+		                 AND (q.expires_at=0 OR q.expires_at>?))
+		  AND EXISTS (SELECT 1 FROM receive_attempts ra
+		               WHERE ra.queue=? AND ra.attempt_id=? AND ra.response=? AND ra.expires_at>?)
+		  AND id IN (` + strings.Join(inPlaceholders, ",") + `)`
+	replayArgs := make([]any, 0, 8+leaseCount)
+	replayArgs = append(replayArgs,
+		q.name, now,
+		q.name, now,
+		q.name, attemptID, attemptBlob, now,
+	)
+	for _, lease := range leases {
+		replayArgs = append(replayArgs, lease.SeqNumber)
+	}
+
+	firstSQL := firstClaimSQLFor(q.ordering, true, true)
+	firstArgs := []any{
+		lockUntil, tokens[0],
+		q.name, now, q.lockDurationMs, string(q.ordering), q.expiresAtMs,
+		attemptID, now,
+		now, now,
+	}
+
+	ttl := q.lockDurationMs
+	if ttl < recvAttemptTTLFloorMs {
+		ttl = recvAttemptTTLFloorMs
+	}
+	attemptExpires := boundedDeadlineMs(now, ttl, q.expiresAtMs)
+	var attemptStmt libsqlcompat.PipelineStmt
+	if count == 1 {
+		attemptSQL := `INSERT OR REPLACE INTO receive_attempts(queue,attempt_id,response,created_at,expires_at)
+			SELECT ?, ?,
+			       '{"version":1,"mode":0,"leases":[{"seq_number":' || id || ',"lock_token":"' || lock_token || '","locked_until_ms":' || locked_until || '}]}',
+			       ?, ?
+			  FROM messages
+			 WHERE queue=? AND lock_token=? AND state='locked'`
+		attemptStmt = libsqlcompat.PipelineStmt{
+			SQL:      attemptSQL,
+			Args:     []any{q.name, attemptID, now, attemptExpires, q.name, tokens[0]},
+			WantRows: false,
+		}
+	} else {
+		tokPlaceholders := strings.TrimSuffix(strings.Repeat("?,", count), ",")
+		attemptSQL := `INSERT OR REPLACE INTO receive_attempts(queue,attempt_id,response,created_at,expires_at)
+			SELECT ?, ?,
+			       '{"version":1,"mode":0,"leases":[' || leases || ']}',
+			       ?, ?
+			  FROM (
+			    SELECT GROUP_CONCAT('{"seq_number":' || id || ',"lock_token":"' || lock_token || '","locked_until_ms":' || locked_until || '}', ',') AS leases
+			      FROM (
+			        SELECT id, lock_token, locked_until
+			          FROM messages
+			         WHERE queue=? AND state='locked' AND lock_token IN (` + tokPlaceholders + `)
+			         ORDER BY id ASC
+			      )
+			  )
+			 WHERE leases IS NOT NULL`
+		attemptArgs := make([]any, 0, 5+count)
+		attemptArgs = append(attemptArgs, q.name, attemptID, now, attemptExpires, q.name)
+		for _, tok := range tokens {
+			attemptArgs = append(attemptArgs, tok)
+		}
+		attemptStmt = libsqlcompat.PipelineStmt{
+			SQL:      attemptSQL,
+			Args:     attemptArgs,
+			WantRows: false,
+		}
+	}
+
+	steps := make([]libsqlcompat.PipelineStmt, 0, count+5)
+	steps = append(steps, libsqlcompat.PipelineStmt{SQL: "BEGIN", WantRows: false})
+	steps = append(steps, libsqlcompat.PipelineStmt{SQL: casDeleteSQL, Args: casDeleteArgs, WantRows: false})
+	steps = append(steps, libsqlcompat.PipelineStmt{SQL: replaySQL, Args: replayArgs, WantRows: true})
+	steps = append(steps, libsqlcompat.PipelineStmt{SQL: firstSQL, Args: firstArgs, WantRows: true})
+	for i := 1; i < count; i++ {
+		steps = append(steps, libsqlcompat.PipelineStmt{
+			SQL: remoteChainedClaimSQL,
+			Args: []any{
+				lockUntil, tokens[i],
+				q.name,
+				q.name, tokens[i-1],
+				now, now,
+			},
+			WantRows: true,
+		})
+	}
+	steps = append(steps, attemptStmt)
+	steps = append(steps, libsqlcompat.PipelineStmt{SQL: "COMMIT", WantRows: false})
+	return libsqlcompat.PipelineStmt{Batch: steps}, tokens, true
+}
+
+// tryFastReceiveAttemptRemote atomically handles an existing PeekLock
+// receive_attempts record in 1 remote write RTT:
+//   - If every saved lease is still validly owned at tx `now`, replays the exact
+//     original batch (tokens and original deadlines) without claiming new work.
+//   - If any saved lease expired, was settled, or lost ownership, CAS-deletes
+//     the stale attempt row and claims up to wantK (<= 16) fresh messages under
+//     the same AttemptID in the same SQLite transaction.
+func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, max, activeCount int, attemptID, attemptBlob string) ([]*Message, bool, error) {
+	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) || !utf8.ValidString(attemptID) || !utf8.ValidString(attemptBlob) {
+		return nil, false, nil
+	}
+	stored, err := decodeStoredReceiveAttempt(attemptBlob)
+	if err != nil {
+		return nil, false, nil
+	}
+	expectedBySeq, ok := validateFastAttemptLeases(stored)
+	if !ok {
+		return nil, false, nil
+	}
+	wantK := 1
+	if activeCount > 0 {
+		var canFast bool
+		wantK, canFast = e.fastReceiveClaimCount(q, max, activeCount)
+		if !canFast {
+			return nil, false, nil
+		}
+	}
+
+	epoch := e.observationEpoch()
+	var (
+		tokens  []string
+		usedNow int64
+	)
+	sr, handled, err := e.db.pipelineWriteWithPermit(ctx, nil, func() (libsqlcompat.PipelineStmt, bool) {
+		usedNow = e.now()
+		stmt, t, valid := buildAttemptPipelineStmt(q, wantK, attemptID, attemptBlob, stored.Leases, usedNow)
+		if !valid {
+			e.invalidateLifecycle(q.name)
+			return libsqlcompat.PipelineStmt{}, false
+		}
+		tokens = t
+		return stmt, true
+	})
+	if !handled {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+
+	wantSteps := wantK + 5
+	if len(sr.BatchRows) != wantSteps {
+		return nil, true, unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt batch returned %d steps, want %d", len(sr.BatchRows), wantSteps))
+	}
+
+	claimed := make([]*Message, 0, wantK)
+	for i := 0; i < wantK; i++ {
+		stepRows := sr.BatchRows[3+i]
+		if len(stepRows) == 0 {
+			break
+		}
+		if len(stepRows) != 1 {
+			return nil, true, unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt claim step %d returned %d rows", i, len(stepRows)))
+		}
+		m, derr := decodeClaimedPipelineRow(stepRows[0], tokens[i])
+		if derr != nil {
+			return nil, true, derr
+		}
+		claimed = append(claimed, m)
+	}
+
+	replayRows := sr.BatchRows[2]
+	if len(replayRows) == len(stored.Leases) {
+		if len(claimed) > 0 {
+			return nil, true, unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt both replayed and claimed rows"))
+		}
+		actual := make(map[int64]*Message, len(replayRows))
+		allMatch := true
+		for _, row := range replayRows {
+			msg, derr := decodeReplayPipelineRow(row)
+			if derr != nil {
+				return nil, true, derr
+			}
+			lease, exists := expectedBySeq[msg.SeqNumber]
+			if !exists || msg.LockToken != lease.LockToken || msg.LockedUntilMs <= usedNow {
+				allMatch = false
+				break
+			}
+			actual[msg.SeqNumber] = msg
+		}
+		if allMatch && len(actual) == len(stored.Leases) {
+			out := make([]*Message, len(stored.Leases))
+			for i, lease := range stored.Leases {
+				msg := actual[lease.SeqNumber]
+				// Preserve the deadline observed in the original response.
+				msg.LockedUntilMs = lease.LockedUntilMs
+				out[i] = msg
+			}
+			return out, true, nil
+		}
+	}
+
+	if len(claimed) == 0 {
+		return nil, false, nil
+	}
+	e.recordMessage(q.name, "delivered", int64(len(claimed)), epoch)
+	var redelivered int64
+	for _, m := range claimed {
+		if m.DeliveryCount > 1 {
+			redelivered++
+		}
+	}
+	if redelivered > 0 {
+		e.recordMessage(q.name, "redelivered", redelivered, epoch)
+	}
+	return claimed, true, nil
 }
 
 // loadQueueRemote loads one queue metadata row on remote HTTP/Hrana via an

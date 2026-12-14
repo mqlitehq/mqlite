@@ -58,6 +58,14 @@ upgrade notes before replacing a broker.
   worst-case response-size budget) so `max_messages > 16` never stalls the
   remote writer or expires early leases behind an `O(max * RTT)` transaction;
   callers loop for remaining messages.
+- Fix: remote Peek-Lock `Receive` retries carrying an existing
+  `receive_attempt_id` now handle both live replay and stale-attempt replacement
+  (after full or partial lease expiry/settlement) in one bounded remote write
+  round trip after the read probe (at most 16 fresh messages per round trip,
+  preserving live tokens on replay and leaving other still-live leases untouched
+  on partial invalidation). Previously, retrying the same `receive_attempt_id`
+  after its leases expired fell into an `O(max * RTT)` interactive claim loop
+  that could expire freshly claimed leases before `Receive` returned.
 
 ### Protect managed Receiver leases under high WAN RTT
 

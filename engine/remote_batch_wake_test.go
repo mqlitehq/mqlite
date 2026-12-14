@@ -602,3 +602,511 @@ func (stringReadCloser) Close() error { return nil }
 func newReadCloserString(s string) stringReadCloser {
 	return stringReadCloser{strings.NewReader(s)}
 }
+
+func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
+	t.Run("full_expiry_bounded_16_17_256", func(t *testing.T) {
+		for _, maxReq := range []int{16, 17, 256} {
+			maxReq := maxReq
+			t.Run(fmt.Sprintf("max_%d", maxReq), func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				f := newSQLiteHranaFixture(t)
+				e := f.openEngine(t, true)
+				if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000}); err != nil {
+					t.Fatal(err)
+				}
+				const initialBatch = 16
+				const freshBatch = 20
+				msgs := make([]OutMessage, initialBatch+freshBatch)
+				for i := range msgs {
+					id := fmt.Sprintf("exp-%d-%02d", maxReq, i)
+					msgs[i] = OutMessage{MessageID: id, Body: []byte(id)}
+				}
+				seqs, err := e.Send(ctx, "q", msgs...)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				f.delay.Store(int64(200 * time.Millisecond))
+				first, err := e.Receive(ctx, "q", ReceiveOptions{
+					MaxMessages: maxReq,
+					WaitMs:      20000,
+					Mode:        PeekLock,
+					AttemptID:   "att-full-exp",
+				})
+				if err != nil || len(first) != 16 {
+					t.Fatalf("initial Receive: len=%d err=%v, want 16", len(first), err)
+				}
+
+				// Wait past the 3s lease while the 5m receive_attempts row stays live.
+				time.Sleep(3200 * time.Millisecond)
+
+				before := f.snapshot()
+				start := time.Now()
+				got, err := e.Receive(ctx, "q", ReceiveOptions{
+					MaxMessages: maxReq,
+					WaitMs:      20000,
+					Mode:        PeekLock,
+					AttemptID:   "att-full-exp",
+				})
+				elapsed := time.Since(start)
+				after := f.snapshot()
+				now := e.now()
+				f.delay.Store(0)
+
+				if err != nil {
+					t.Fatalf("stale-attempt retry err=%v", err)
+				}
+				if len(got) != 16 {
+					t.Fatalf("stale-attempt retry len=%d, want 16 (bounded)", len(got))
+				}
+				totalHTTP := after.Requests - before.Requests
+				interactive := after.InteractiveBegins - before.InteractiveBegins
+				if totalHTTP > 2 || interactive != 0 {
+					t.Fatalf("stale-attempt retry HTTP=%d interactive=%d elapsed=%v, want HTTP<=2 interactive=0",
+						totalHTTP, interactive, elapsed)
+				}
+				for i, m := range got {
+					if m.SeqNumber != seqs[initialBatch+i] || m.DeliveryCount != 1 {
+						t.Fatalf("got[%d] seq=%d dc=%d, want seq=%d dc=1", i, m.SeqNumber, m.DeliveryCount, seqs[initialBatch+i])
+					}
+					if m.LockedUntilMs <= now {
+						t.Fatalf("got[%d] expired at return (rem=%dms)", i, m.LockedUntilMs-now)
+					}
+				}
+				// Expired tokens from the first batch must never be re-granted or settleable.
+				if err := e.Complete(ctx, "q", first[0].SeqNumber, first[0].LockToken); !errors.Is(err, ErrLockLost) {
+					t.Fatalf("Complete with expired first token err=%v, want ErrLockLost", err)
+				}
+				// Fresh batch must settle immediately.
+				items := make([]SettleItem, len(got))
+				for i, m := range got {
+					items[i] = SettleItem{SeqNumber: m.SeqNumber, LockToken: m.LockToken}
+				}
+				res, err := e.CompleteBatch(ctx, "q", items)
+				if err != nil {
+					t.Fatalf("CompleteBatch fresh: %v", err)
+				}
+				for i, r := range res {
+					if !r.Ok {
+						t.Fatalf("CompleteBatch fresh[%d] not ok", i)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("live_replay_preserves_tokens_and_deadlines", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 5000}); err != nil {
+			t.Fatal(err)
+		}
+		msgs := make([]OutMessage, 20)
+		for i := range msgs {
+			id := fmt.Sprintf("live-%02d", i)
+			msgs[i] = OutMessage{MessageID: id, Body: []byte(id)}
+		}
+		if _, err := e.Send(ctx, "q", msgs...); err != nil {
+			t.Fatal(err)
+		}
+
+		f.delay.Store(int64(200 * time.Millisecond))
+		first, err := e.Receive(ctx, "q", ReceiveOptions{
+			MaxMessages: 17,
+			Mode:        PeekLock,
+			AttemptID:   "att-live-replay",
+		})
+		if err != nil || len(first) != 16 {
+			t.Fatalf("first Receive: len=%d err=%v, want 16", len(first), err)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		before := f.snapshot()
+		replayed, err := e.Receive(ctx, "q", ReceiveOptions{
+			MaxMessages: 17,
+			Mode:        PeekLock,
+			AttemptID:   "att-live-replay",
+		})
+		after := f.snapshot()
+		f.delay.Store(0)
+
+		if err != nil || len(replayed) != 16 {
+			t.Fatalf("live replay: len=%d err=%v, want 16", len(replayed), err)
+		}
+		if gotHTTP := after.Requests - before.Requests; gotHTTP > 2 {
+			t.Fatalf("live replay HTTP=%d, want <=2", gotHTTP)
+		}
+		if gotInter := after.InteractiveBegins - before.InteractiveBegins; gotInter != 0 {
+			t.Fatalf("live replay interactive=%d, want 0", gotInter)
+		}
+		for i := range first {
+			if replayed[i].SeqNumber != first[i].SeqNumber ||
+				replayed[i].LockToken != first[i].LockToken ||
+				replayed[i].LockedUntilMs != first[i].LockedUntilMs ||
+				replayed[i].DeliveryCount != 1 {
+				t.Fatalf("live replay[%d] mismatch: got (%d,%s,%d,%d) want (%d,%s,%d,1)",
+					i, replayed[i].SeqNumber, replayed[i].LockToken, replayed[i].LockedUntilMs, replayed[i].DeliveryCount,
+					first[i].SeqNumber, first[i].LockToken, first[i].LockedUntilMs)
+			}
+		}
+		// Remaining 4 messages must still be active (replay must not claim extra work).
+		st, err := e.Stats(ctx, "q")
+		if err != nil || st.Active != 4 || st.Locked != 16 {
+			t.Fatalf("stats after live replay: %+v err=%v, want Active=4 Locked=16", st, err)
+		}
+	})
+
+	t.Run("partial_token_invalidation_keeps_other_live_leases", func(t *testing.T) {
+		for _, op := range []string{"complete", "abandon"} {
+			op := op
+			t.Run(op, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				f := newSQLiteHranaFixture(t)
+				e := f.openEngine(t, true)
+				if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 10000}); err != nil {
+					t.Fatal(err)
+				}
+				msgs := make([]OutMessage, 32)
+				for i := range msgs {
+					id := fmt.Sprintf("part-%s-%02d", op, i)
+					msgs[i] = OutMessage{MessageID: id, Body: []byte(id)}
+				}
+				if _, err := e.Send(ctx, "q", msgs...); err != nil {
+					t.Fatal(err)
+				}
+
+				first, err := e.Receive(ctx, "q", ReceiveOptions{
+					MaxMessages: 16,
+					Mode:        PeekLock,
+					AttemptID:   "att-partial",
+				})
+				if err != nil || len(first) != 16 {
+					t.Fatalf("first Receive: len=%d err=%v", len(first), err)
+				}
+
+				// Invalidate exactly ONE lease (index 7) while the other 15 remain live.
+				if op == "complete" {
+					if err := e.Complete(ctx, "q", first[7].SeqNumber, first[7].LockToken); err != nil {
+						t.Fatalf("complete index 7: %v", err)
+					}
+				} else {
+					if err := e.Abandon(ctx, "q", first[7].SeqNumber, first[7].LockToken, 0); err != nil {
+						t.Fatalf("abandon index 7: %v", err)
+					}
+				}
+
+				liveSet := make(map[int64]string, 15)
+				for i, m := range first {
+					if i != 7 {
+						liveSet[m.SeqNumber] = m.LockToken
+					}
+				}
+
+				f.delay.Store(int64(200 * time.Millisecond))
+				before := f.snapshot()
+				reclaimed, err := e.Receive(ctx, "q", ReceiveOptions{
+					MaxMessages: 17,
+					Mode:        PeekLock,
+					AttemptID:   "att-partial",
+				})
+				after := f.snapshot()
+				now := e.now()
+				f.delay.Store(0)
+
+				if err != nil || len(reclaimed) != 16 {
+					t.Fatalf("partial-invalidated retry: len=%d err=%v, want 16", len(reclaimed), err)
+				}
+				if gotHTTP := after.Requests - before.Requests; gotHTTP > 2 {
+					t.Fatalf("partial-invalidated retry HTTP=%d, want <=2", gotHTTP)
+				}
+				if gotInter := after.InteractiveBegins - before.InteractiveBegins; gotInter != 0 {
+					t.Fatalf("partial-invalidated retry interactive=%d, want 0", gotInter)
+				}
+				for i, m := range reclaimed {
+					if m.LockedUntilMs <= now {
+						t.Fatalf("reclaimed[%d] expired at return", i)
+					}
+					if _, stillLive := liveSet[m.SeqNumber]; stillLive {
+						t.Fatalf("reclaimed[%d] seq=%d stole a still-live lease from original batch", i, m.SeqNumber)
+					}
+				}
+				// All 15 still-live original tokens must remain intact and settleable.
+				origItems := make([]SettleItem, 0, 15)
+				for seq, tok := range liveSet {
+					origItems = append(origItems, SettleItem{SeqNumber: seq, LockToken: tok})
+				}
+				origRes, err := e.CompleteBatch(ctx, "q", origItems)
+				if err != nil {
+					t.Fatalf("CompleteBatch original 15 live leases: %v", err)
+				}
+				for i, r := range origRes {
+					if !r.Ok {
+						t.Fatalf("original live lease[%d] lost ownership after partial invalidation", i)
+					}
+				}
+				// All 16 newly reclaimed messages must also settle cleanly.
+				newItems := make([]SettleItem, len(reclaimed))
+				for i, m := range reclaimed {
+					newItems[i] = SettleItem{SeqNumber: m.SeqNumber, LockToken: m.LockToken}
+				}
+				newRes, err := e.CompleteBatch(ctx, "q", newItems)
+				if err != nil {
+					t.Fatalf("CompleteBatch reclaimed 16: %v", err)
+				}
+				for i, r := range newRes {
+					if !r.Ok {
+						t.Fatalf("reclaimed[%d] settlement not ok", i)
+					}
+				}
+				wantActive := int64(0)
+				if op == "abandon" {
+					wantActive = 1 // 16 fresh + 1 abandoned = 17 eligible, 16 reclaimed -> 1 active left
+				}
+				st, err := e.Stats(ctx, "q")
+				if err != nil || st.Active != wantActive || st.Locked != 0 {
+					t.Fatalf("final stats: %+v err=%v, want Active=%d Locked=0", st, err, wantActive)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_retries_after_stale_expiry", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000}); err != nil {
+			t.Fatal(err)
+		}
+		msgs := make([]OutMessage, 48)
+		for i := range msgs {
+			id := fmt.Sprintf("conc-%02d", i)
+			msgs[i] = OutMessage{MessageID: id, Body: []byte(id)}
+		}
+		if _, err := e.Send(ctx, "q", msgs...); err != nil {
+			t.Fatal(err)
+		}
+		first, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-conc"})
+		if err != nil || len(first) != 16 {
+			t.Fatalf("first: len=%d err=%v", len(first), err)
+		}
+		time.Sleep(3200 * time.Millisecond)
+
+		f.delay.Store(int64(200 * time.Millisecond))
+		const callers = 4
+		type resT struct {
+			msgs []*Message
+			err  error
+		}
+		results := make([]resT, callers)
+		var wg sync.WaitGroup
+		startCh := make(chan struct{})
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-startCh
+				m, rerr := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 17, Mode: PeekLock, AttemptID: "att-conc"})
+				results[idx] = resT{m, rerr}
+			}(i)
+		}
+		close(startCh)
+		wg.Wait()
+		now := e.now()
+		f.delay.Store(0)
+
+		base := results[0].msgs
+		if results[0].err != nil || len(base) != 16 {
+			t.Fatalf("caller[0]: len=%d err=%v, want 16", len(base), results[0].err)
+		}
+		for c := 0; c < callers; c++ {
+			if results[c].err != nil || len(results[c].msgs) != 16 {
+				t.Fatalf("caller[%d]: len=%d err=%v, want 16", c, len(results[c].msgs), results[c].err)
+			}
+			for j := range base {
+				m := results[c].msgs[j]
+				if m.LockedUntilMs <= now {
+					t.Fatalf("caller[%d][%d] expired at return", c, j)
+				}
+				if m.SeqNumber != base[j].SeqNumber || m.LockToken != base[j].LockToken || m.LockedUntilMs != base[j].LockedUntilMs {
+					t.Fatalf("caller[%d][%d] diverged from caller[0]: double-claim detected", c, j)
+				}
+			}
+		}
+		// Exactly 16 fresh messages should be locked; the remaining 16 fresh stay active.
+		st, err := e.Stats(ctx, "q")
+		if err != nil || st.Active != 16 {
+			t.Fatalf("stats after concurrent retries: %+v err=%v, want Active=16 (no double-claim)", st, err)
+		}
+		items := make([]SettleItem, len(base))
+		for i, m := range base {
+			items[i] = SettleItem{SeqNumber: m.SeqNumber, LockToken: m.LockToken}
+		}
+		if res, err := e.CompleteBatch(ctx, "q", items); err != nil {
+			t.Fatalf("CompleteBatch: %v", err)
+		} else {
+			for i, r := range res {
+				if !r.Ok {
+					t.Fatalf("CompleteBatch[%d] not ok", i)
+				}
+			}
+		}
+	})
+
+	t.Run("restart_before_and_after_expiry", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		openEng := func() *Engine {
+			eng, err := Open(ctx, Options{
+				DB:                      f.dsn,
+				DisableBackground:       true,
+				PreserveUnexpiredLeases: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return eng
+		}
+
+		e1 := openEng()
+		if err := e1.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000}); err != nil {
+			t.Fatal(err)
+		}
+		msgs := make([]OutMessage, 36)
+		for i := range msgs {
+			id := fmt.Sprintf("rst-%02d", i)
+			msgs[i] = OutMessage{MessageID: id, Body: []byte(id)}
+		}
+		if _, err := e1.Send(ctx, "q", msgs...); err != nil {
+			t.Fatal(err)
+		}
+		first, err := e1.Receive(ctx, "q", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-rst"})
+		if err != nil || len(first) != 16 {
+			t.Fatalf("first: len=%d err=%v", len(first), err)
+		}
+		if err := e1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Restart #1 BEFORE expiry: valid replay must return identical tokens in <=2 HTTP POSTs.
+		e2 := openEng()
+		if _, err := e2.loadQueue(ctx, "q"); err != nil {
+			t.Fatal(err)
+		}
+		f.delay.Store(int64(200 * time.Millisecond))
+		before1 := f.snapshot()
+		replayed, err := e2.Receive(ctx, "q", ReceiveOptions{MaxMessages: 17, Mode: PeekLock, AttemptID: "att-rst"})
+		after1 := f.snapshot()
+		f.delay.Store(0)
+		if err != nil || len(replayed) != 16 {
+			t.Fatalf("post-restart live replay: len=%d err=%v", len(replayed), err)
+		}
+		if gotHTTP := after1.Requests - before1.Requests; gotHTTP > 2 {
+			t.Fatalf("post-restart live replay HTTP=%d, want <=2", gotHTTP)
+		}
+		for i := range first {
+			if replayed[i].SeqNumber != first[i].SeqNumber || replayed[i].LockToken != first[i].LockToken {
+				t.Fatalf("post-restart live replay[%d] token changed", i)
+			}
+		}
+		if err := e2.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait past 3s expiry, then Restart #2 AFTER expiry: bounded reclaim in <=2 HTTP POSTs.
+		time.Sleep(3200 * time.Millisecond)
+		e3 := openEng()
+		defer func() { _ = e3.Close() }()
+		if _, err := e3.loadQueue(ctx, "q"); err != nil {
+			t.Fatal(err)
+		}
+		f.delay.Store(int64(200 * time.Millisecond))
+		before2 := f.snapshot()
+		reclaimed, err := e3.Receive(ctx, "q", ReceiveOptions{MaxMessages: 17, Mode: PeekLock, AttemptID: "att-rst"})
+		after2 := f.snapshot()
+		now := e3.now()
+		f.delay.Store(0)
+		if err != nil || len(reclaimed) != 16 {
+			t.Fatalf("post-restart expired reclaim: len=%d err=%v", len(reclaimed), err)
+		}
+		if gotHTTP := after2.Requests - before2.Requests; gotHTTP > 2 {
+			t.Fatalf("post-restart expired reclaim HTTP=%d, want <=2", gotHTTP)
+		}
+		for i, m := range reclaimed {
+			if m.LockedUntilMs <= now {
+				t.Fatalf("reclaimed[%d] expired at return", i)
+			}
+		}
+		if err := e3.Complete(ctx, "q", first[0].SeqNumber, first[0].LockToken); !errors.Is(err, ErrLockLost) {
+			t.Fatalf("expired token Complete err=%v, want ErrLockLost", err)
+		}
+		if err := e3.Complete(ctx, "q", reclaimed[0].SeqNumber, reclaimed[0].LockToken); err != nil {
+			t.Fatalf("reclaimed[0] immediate Complete err=%v", err)
+		}
+	})
+
+	t.Run("legacy_over32_lease_stale_fallback", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000}); err != nil {
+			t.Fatal(err)
+		}
+		msgs := make([]OutMessage, 20)
+		for i := range msgs {
+			id := fmt.Sprintf("leg-%02d", i)
+			msgs[i] = OutMessage{MessageID: id, Body: []byte(id)}
+		}
+		if _, err := e.Send(ctx, "q", msgs...); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a synthetic stale attempt with 33 leases (> maxFastAttemptLeases=32)
+		// referencing nonexistent/expired sequence numbers so lookupAttempt invalidates it.
+		var leases []storedReceiveLease
+		now := e.now()
+		for i := 1; i <= 33; i++ {
+			leases = append(leases, storedReceiveLease{
+				SeqNumber:     int64(10000 + i),
+				LockToken:     fmt.Sprintf("stale-tok-%d", i),
+				LockedUntilMs: now - 1000,
+			})
+		}
+		if err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
+			var dummy []*Message
+			for _, l := range leases {
+				dummy = append(dummy, &Message{SeqNumber: l.SeqNumber, LockToken: l.LockToken, LockedUntilMs: l.LockedUntilMs})
+			}
+			return storeAttempt(ctx, tx, "q", "att-legacy-33", PeekLock, dummy, now, now+300000)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		f.delay.Store(int64(200 * time.Millisecond))
+		got, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 256, Mode: PeekLock, AttemptID: "att-legacy-33"})
+		afterNow := e.now()
+		f.delay.Store(0)
+		if err != nil || len(got) != 16 {
+			t.Fatalf("legacy >32 stale fallback: len=%d err=%v, want 16", len(got), err)
+		}
+		for i, m := range got {
+			if m.LockedUntilMs <= afterNow {
+				t.Fatalf("legacy fallback got[%d] expired at return", i)
+			}
+		}
+		if err := e.Complete(ctx, "q", got[0].SeqNumber, got[0].LockToken); err != nil {
+			t.Fatalf("legacy fallback immediate Complete: %v", err)
+		}
+	})
+}
