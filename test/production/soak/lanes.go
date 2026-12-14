@@ -31,6 +31,11 @@ type ownership struct {
 	enqueued, deadline time.Time
 }
 
+type attemptChunk struct {
+	attempt string
+	indices []int
+}
+
 type batch struct {
 	plan                      plan
 	ledger                    *batchLedger
@@ -42,6 +47,7 @@ type batch struct {
 	reset                     map[string]bool
 	done                      map[string]bool
 	hits                      map[string]bool
+	attemptChunks             map[string][]attemptChunk
 	sent, deliveries, replays uint64
 }
 
@@ -175,22 +181,27 @@ func (b *batch) observe(q, kind string, m *mq.Message) error {
 }
 
 func (b *batch) receive(ctx context.Context, q string, indices []int, count int, opts mq.RecvOpts, replay bool) ([]*mq.Message, error) {
-	opts.Max = len(indices)
+	if replay {
+		return b.replayReceive(ctx, q, indices, count, opts)
+	}
+	baseAttempt := opts.Attempt
 	expected := map[string]int{}
 	for _, i := range indices {
 		expected[b.plan.Inputs[i].ID] = i
 	}
 	got := map[string]*mq.Message{}
+	var chunks []attemptChunk
+	part := 0
 	for len(got) < len(indices) {
+		opts.Max = len(indices) - len(got)
 		rows, err := b.api.Receive(ctx, q, opts)
 		if err != nil {
 			return nil, err
 		}
+		chunkIndices := make([]int, 0, len(rows))
 		for _, m := range rows {
 			kind := "fresh"
-			if replay {
-				kind = "attempt-replay"
-			} else if opts.AtMostOnce {
+			if opts.AtMostOnce {
 				kind = "receive-delete"
 			}
 			if err := b.observe(q, kind, m); err != nil {
@@ -218,7 +229,7 @@ func (b *batch) receive(ctx context.Context, q string, indices []int, count int,
 			if opts.AtMostOnce && !m.LockedUntil.IsZero() {
 				return nil, errors.New("receive-delete returned a lease")
 			}
-			if !opts.AtMostOnce && !replay && !m.LockedUntil.After(time.Now()) {
+			if !opts.AtMostOnce && !m.LockedUntil.After(time.Now()) {
 				return nil, errors.New("fresh delivery returned an expired lease")
 			}
 			k := key(q, m.MessageID)
@@ -231,39 +242,116 @@ func (b *batch) receive(ctx context.Context, q string, indices []int, count int,
 				return nil, errors.New("one sequence identifies multiple logical messages")
 			}
 			b.sequences[seqKey] = m.MessageID
-			if replay {
-				if old.count == 0 || old.count != count || old.token != m.LockToken() || !old.deadline.Equal(m.LockedUntil) || !old.enqueued.Equal(m.EnqueuedAt) {
-					return nil, errors.New("attempt replay changed ownership/content timing")
-				}
-				b.replays++
-			} else {
-				if old.count != 0 && (old.token == m.LockToken() || (!b.reset[k] && count != old.count+1)) {
-					return nil, errors.New("fresh redelivery did not increment/fence ownership")
-				}
-				if old.count != 0 && !old.enqueued.Equal(m.EnqueuedAt) {
-					return nil, errors.New("redelivery changed enqueue timestamp")
-				}
-				b.reset[k] = false
-				b.deliveries++
-				b.owners[k] = ownership{m.SequenceNumber, count, m.LockToken(), m.EnqueuedAt, m.LockedUntil}
-				if opts.AtMostOnce {
-					if err := b.terminal(q, m.MessageID); err != nil {
-						return nil, err
-					}
+			if old.count != 0 && (old.token == m.LockToken() || (!b.reset[k] && count != old.count+1)) {
+				return nil, errors.New("fresh redelivery did not increment/fence ownership")
+			}
+			if old.count != 0 && !old.enqueued.Equal(m.EnqueuedAt) {
+				return nil, errors.New("redelivery changed enqueue timestamp")
+			}
+			b.reset[k] = false
+			b.deliveries++
+			b.owners[k] = ownership{m.SequenceNumber, count, m.LockToken(), m.EnqueuedAt, m.LockedUntil}
+			if opts.AtMostOnce {
+				if err := b.terminal(q, m.MessageID); err != nil {
+					return nil, err
 				}
 			}
 			got[m.MessageID] = m
+			chunkIndices = append(chunkIndices, i)
 		}
-		if len(got) < len(indices) {
-			// An attempt replays its original result forever; a partial result is
-			// already a failed contract, not a reason to collect duplicates.
-			if opts.Attempt != "" && len(rows) > 0 {
-				return nil, errors.New("receive attempt returned an incomplete expected batch")
+		if baseAttempt != "" && len(chunkIndices) > 0 {
+			// A non-empty Receive binds this AttemptID to its returned subset
+			// within the attempt's validity and ownership window; claim any
+			// remaining expected IDs with a fresh AttemptID and replay each
+			// recorded subset separately.
+			chunks = append(chunks, attemptChunk{attempt: opts.Attempt, indices: chunkIndices})
+			if len(got) < len(indices) {
+				part++
+				opts.Attempt = fmt.Sprintf("%s#part%d", baseAttempt, part)
 			}
+		}
+		if len(got) < len(indices) && len(rows) == 0 {
 			if err := waitUntil(ctx, time.Now().Add(100*time.Millisecond)); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if baseAttempt != "" {
+		if b.attemptChunks == nil {
+			b.attemptChunks = map[string][]attemptChunk{}
+		}
+		b.attemptChunks[baseAttempt] = chunks
+	}
+	ordered := make([]*mq.Message, len(indices))
+	for pos, i := range indices {
+		ordered[pos] = got[b.plan.Inputs[i].ID]
+	}
+	return ordered, nil
+}
+
+func (b *batch) replayReceive(ctx context.Context, q string, indices []int, count int, opts mq.RecvOpts) ([]*mq.Message, error) {
+	chunks := b.attemptChunks[opts.Attempt]
+	if len(chunks) == 0 {
+		chunks = []attemptChunk{{attempt: opts.Attempt, indices: indices}}
+	}
+	got := map[string]*mq.Message{}
+	for _, chunk := range chunks {
+		chunkOpts := opts
+		chunkOpts.Attempt = chunk.attempt
+		chunkOpts.Max = len(chunk.indices)
+		rows, err := b.api.Receive(ctx, q, chunkOpts)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) != len(chunk.indices) {
+			return nil, fmt.Errorf("attempt replay %s returned %d messages, want exact recorded subset of %d", chunk.attempt, len(rows), len(chunk.indices))
+		}
+		expected := map[string]int{}
+		for _, i := range chunk.indices {
+			expected[b.plan.Inputs[i].ID] = i
+		}
+		chunkSeen := map[string]bool{}
+		for _, m := range rows {
+			if err := b.observe(q, "attempt-replay", m); err != nil {
+				return nil, err
+			}
+			i, ok := expected[m.MessageID]
+			if !ok {
+				return nil, fmt.Errorf("attempt replay %s returned unexpected identity in %s: %s", chunk.attempt, q, m.MessageID)
+			}
+			if chunkSeen[m.MessageID] || got[m.MessageID] != nil {
+				return nil, fmt.Errorf("duplicate identity in attempt replay %s: %s", chunk.attempt, m.MessageID)
+			}
+			chunkSeen[m.MessageID] = true
+			if err := checkContent(m, b.plan.Inputs[i]); err != nil {
+				return nil, err
+			}
+			if m.SequenceNumber <= 0 || m.DeliveryCount != count {
+				return nil, fmt.Errorf("wrong sequence/delivery count in replay for %s: %d/%d want count %d", m.MessageID, m.SequenceNumber, m.DeliveryCount, count)
+			}
+			if m.EnqueuedAt.IsZero() || m.EnqueuedAt.UnixMilli() < b.plan.CreatedAt || m.EnqueuedAt.After(time.Now()) {
+				return nil, errors.New("delivery enqueue timestamp is outside its send/observation interval")
+			}
+			if opts.AtMostOnce != (m.LockToken() == "") {
+				return nil, errors.New("receive mode has wrong token presence")
+			}
+			if opts.AtMostOnce && !m.LockedUntil.IsZero() {
+				return nil, errors.New("receive-delete returned a lease")
+			}
+			k := key(q, m.MessageID)
+			old := b.owners[k]
+			if old.sequence != 0 && old.sequence != m.SequenceNumber {
+				return nil, errors.New("message sequence changed")
+			}
+			if old.count == 0 || old.count != count || old.token != m.LockToken() || !old.deadline.Equal(m.LockedUntil) || !old.enqueued.Equal(m.EnqueuedAt) {
+				return nil, errors.New("attempt replay changed ownership/content timing")
+			}
+			b.replays++
+			got[m.MessageID] = m
+		}
+	}
+	if len(got) != len(indices) {
+		return nil, fmt.Errorf("attempt replay covered %d/%d expected identities", len(got), len(indices))
 	}
 	ordered := make([]*mq.Message, len(indices))
 	for pos, i := range indices {

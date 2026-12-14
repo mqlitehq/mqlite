@@ -14,7 +14,7 @@ import (
 
 const (
 	maxFastBatchClaim       = 16
-	remoteReceiveProbeLimit = maxFastBatchClaim + 1
+	remoteReceiveProbeLimit = maxFastBatchClaim
 
 	maxPendingReceiveGroups = 2
 	maxReceivePipelineItems = 32

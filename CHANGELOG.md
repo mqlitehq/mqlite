@@ -46,12 +46,18 @@ upgrade notes before replacing a broker.
   `GroupFIFO`/`StrictFIFO` queue (or a grouped message on any queue) now wakes
   parked long-poll `Receive` calls on both backends. Previously the next message
   of the group could wait up to the full 20-second poll.
-- Fix: a remote `Receive` with `max_messages` of exactly 16 stayed on the
-  1-round-trip path only up to 15 because of an integer-division budget cliff; it
-  now covers 16. `max_messages` above 16 still uses the multi-round-trip
-  transaction path, which is slower and can consume part of a short lock
-  duration before the response returns; keep remote Receiver concurrency (and
-  therefore prefetch) at 16 or below, or run several Receivers.
+- Fix: remote parked long-poll batch `Receive` calls carrying
+  `receive_attempt_id` (used by both managed Go `Receiver`s) previously bypassed
+  the fast batch path on notification wakeups and claimed messages one-by-one in
+  an interactive transaction, which could exhaust short leases over high WAN RTT
+  before `Receive` returned. Parked batch wakeups now probe claimable count on
+  the read pool and claim in one bounded Hrana write batch.
+- Fix: remote Peek-Lock `Receive` now covers `max_messages` up to 16 on the
+  1-write-round-trip path (fixing the previous integer-division cliff at 15) and
+  caps remote Peek-Lock claims to at most 16 messages per round trip (within the
+  worst-case response-size budget) so `max_messages > 16` never stalls the
+  remote writer or expires early leases behind an `O(max * RTT)` transaction;
+  callers loop for remaining messages.
 
 ### Protect managed Receiver leases under high WAN RTT
 
@@ -66,8 +72,12 @@ upgrade notes before replacing a broker.
   continue renewing through bounded terminal settlement confirmation, resolving
   any post-commit renewal loss through the exact settlement outcome.
 - Confirm prefetched deliveries requiring an initial lease fence together in one
-  fenced `RenewBatch` call before dispatching handlers, keeping the earliest
-  original watchdog and bounded ordered fallback on older brokers.
+  fenced `RenewBatch` call before dispatching handlers, evaluating watchdogs per
+  member so an already-expired or short-deadline sibling fails closed
+  individually instead of canceling or poisoning still-valid members in the same
+  batch. Deliveries provably expired at broker response time are rejected before
+  handler dispatch even with auto-renew disabled, while preserving broker
+  confirmation when clock headers are unavailable.
 
 ## v0.4.3 — 2026-11-17
 

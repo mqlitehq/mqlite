@@ -496,18 +496,19 @@ func (e *Engine) fastReceiveClaimCount(q queueRow, max, activeCount int) (int, b
 	if wantK == 1 {
 		return 1, true
 	}
-	if wantK > maxFastBatchClaim {
+	// Remote PeekLock Receive uses a bounded 1-RTT Hrana batch up to the
+	// worst-case response byte budget (<= maxFastBatchClaim, 16 by default).
+	// Requests above that cap return up to the bounded batch in one write RTT
+	// instead of falling back to an O(max * RTT) interactive transaction that
+	// stalls the remote writer and can expire early leases before returning.
+	// Only a lowered maxResponseBytes unable to hold even two worst-case
+	// messages falls back to per-row byte accounting in claimRound/claimUpTo.
+	budgetCap := e.maxFastBatchByBudget()
+	if budgetCap < 2 {
 		return 0, false
 	}
-	// If the caller asked for more than maxFastBatchClaim AND the probe hit its
-	// saturation cap (activeCount >= remoteReceiveProbeLimit), keep the full
-	// transactional loop so large pre-loaded queues deliver up to max messages
-	// within maxResponseBytes.
-	if max > maxFastBatchClaim && activeCount >= remoteReceiveProbeLimit {
-		return 0, false
-	}
-	if wantK > e.maxFastBatchByBudget() {
-		return 0, false
+	if wantK > budgetCap {
+		wantK = budgetCap
 	}
 	return wantK, true
 }
@@ -525,9 +526,16 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 			if handled && len(msgs) > 0 {
 				return msgs, nil
 			}
-			return e.claimRound(ctx, q, max, mode, attemptID)
-		}
-		if wokeFromNotify {
+			// Another consumer may have won the notified message, queue metadata
+			// may have drifted, or a concurrent caller may have stored this
+			// AttemptID. Probe on the read pool before opening a write tx.
+			activeCount, hasAttempt, err := e.remoteProbeQueueActive(ctx, q.name, attemptID)
+			if err != nil {
+				return nil, err
+			}
+			if !hasAttempt && activeCount == 0 {
+				return nil, nil
+			}
 			return e.claimRound(ctx, q, max, mode, attemptID)
 		}
 		activeCount, hasAttempt, err := e.remoteProbeQueueActive(ctx, q.name, attemptID)
@@ -545,6 +553,15 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 				}
 				if handled && len(msgs) > 0 {
 					return msgs, nil
+				}
+				// Re-probe before opening a write tx so a lost consumer race
+				// re-parks cleanly without acquiring the remote writer.
+				activeCount, hasAttempt, err = e.remoteProbeQueueActive(ctx, q.name, attemptID)
+				if err != nil {
+					return nil, err
+				}
+				if !hasAttempt && activeCount == 0 {
+					return nil, nil
 				}
 			}
 		}
@@ -581,6 +598,10 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 			}
 			if handled && len(msgs) > 0 {
 				return msgs, nil
+			}
+			activeCount, _, err = e.remoteProbeQueueActive(ctx, q.name, "")
+			if err != nil || activeCount == 0 {
+				return nil, err
 			}
 		}
 	}

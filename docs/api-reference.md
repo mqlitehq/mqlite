@@ -6,15 +6,19 @@ construction. This document is generated from the wire contract in
 [`wire/wire.go`](../wire/wire.go) (the single source of truth shared by the broker
 and the Go SDK, so the two can't drift) and the server's error mapping.
 
-This reference documents released v0.4.3 behavior and follows `main` for later
-documentation corrections. Use the [v0.4.3 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/api-reference.md)
-for the exact release snapshot, or the [v0.4.2 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/api-reference.md)
+This reference on `main` documents released v0.4.3 behavior **plus unreleased
+`main` additions** (clearly marked below and summarized in
+[CHANGELOG.md](../CHANGELOG.md), including remote write-admission / pre-COMMIT
+`503 unavailable` classification, `X-Mqlite-Server-Elapsed-Ms`, bounded remote
+Peek-Lock batching, and updated managed `Receiver` lease handling). Use the
+[v0.4.3 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/api-reference.md)
+for the exact v0.4.3 release snapshot, or the
+[v0.4.2 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/api-reference.md)
 for that installed broker. The broker time header, revised Go managed Receiver
 retry and renewal behavior, 1-second through 1-hour queue lock-duration bounds,
-lease-preserving startup, and coordinated shutdown responses documented here
-are included in v0.4.3; see [CHANGELOG.md](../CHANGELOG.md). v0.3.3 is withdrawn
-and unsupported; use the documentation in the v0.3.2 tag when working with its
-smaller management surface.
+lease-preserving startup, and coordinated shutdown responses are included in
+v0.4.3. v0.3.3 is withdrawn and unsupported; use the documentation in the
+v0.3.2 tag when working with its smaller management surface.
 
 Every RPC body must be exactly one non-null JSON object, including operations
 whose request is otherwise empty (`{}`). Unknown fields and data after that object
@@ -439,8 +443,12 @@ is terminal. Renew and settlement use separate retry policies.
   `receive_attempt_id` (string, optional idempotency key —
   a Peek-Lock retry replays the same batch while all saved leases remain valid;
   Receive-and-Delete replays its tokenless saved response).
-  On a remote Turso/libSQL broker, `max_messages` up to 16 is claimed in one
-  round trip; larger values are valid but use a slower multi-round-trip path (see
+  On a remote Turso/libSQL broker (`main`, unreleased), Peek-Lock `Receive` uses
+  a bounded fast path of up to 16 messages per storage write round trip (with
+  one read-only probe first for batch or send-first calls, and direct 1-RTT
+  writes for single-message / `strict_fifo` notification wakes); requests with
+  `max_messages > 16` return at most 16 messages per round trip rather than
+  falling back to a multi-round-trip interactive claim loop (see
   [turso.md](turso.md)).
 - **Response** `ReceiveResponse`: `messages` ([Message]) — each carries a
   `lock_token` to settle with (peek-lock mode).
@@ -801,7 +809,7 @@ Config is **queue-level**: it's set here, not per `Send`/`Receive`.
 |---|---|---|---|
 | `kind` | string | `queue` | `queue` (normal). `subscription` can reconfigure an existing legitimate backing queue through the advanced engine/wire surface, but cannot create a backing queue without a topic mapping; use `Subscribe` to create one. |
 | `lock_duration_ms` | int (ms) | `30000` (30s) | the **peek-lock window**. At `locked_until_ms`, new settlement and renewal fail immediately; the reaper later returns the row to `active` below the delivery limit or dead-letters it at the limit. `Renew` uses this duration to extend the same live attempt; the committed deadline is never earlier than the existing one. There is **no per-`Receive` override** — it's fixed by the queue. `0` selects the 30s default; an explicit value must be from `1000` through `3600000` (1s–1h), inclusive. Existing databases with an older value outside that range still open, but an explicit reconfiguration must satisfy the range. Upgrade and reconfiguration do not rewrite or shorten a `locked_until_ms` already issued to a consumer. |
-| `max_delivery_count` | int | `10` | ordinary delivery-attempt budget. The Nth ordinary Peek-Lock `Receive` is a usable final attempt; it is dead-lettered with `reason=MaxDeliveryCountExceeded` only if that locked attempt is abandoned, its lease expires, or it is recovered on startup at `delivery_count >= N`. `ReceiveDeferred` increments the count but currently does not use N as an admission check. `0` → the default of 10. |
+| `max_delivery_count` | int | `10` | ordinary delivery-attempt budget. The Nth ordinary Peek-Lock `Receive` is a usable final attempt; it is dead-lettered with `reason=MaxDeliveryCountExceeded` only if that locked attempt is abandoned, its lease expires (including expiry in transit or before handler dispatch / initial confirmation), or it is recovered on startup at `delivery_count >= N`. `ReceiveDeferred` increments the count but currently does not use N as an admission check. `0` → the default of 10. |
 | `default_ttl_ms` | int (ms) | `0` = unlimited | default **and ceiling** for message TTL. A shorter positive Send `ttl_ms` is honored; a longer one is capped. For a scheduled Send the effective TTL starts at scheduled visibility. On expiry normal delivery ends and the message goes to the DLQ or is discarded — see `dead_letter_on_expire`. |
 | `dead_letter_on_expire` | bool | `true` | on TTL expiry: `true` → move to the DLQ; `false` → discard silently. |
 | `dedup_window_ms` | int (ms) | `0` = **off** | duplicate-detection window. `0` disables dedup entirely (then `message_id` is just metadata). `>0` collapses repeats of the same `message_id` within the window — see [The `Message` object → `message_id`, dedup & uniqueness](#message_id-dedup--uniqueness). |
@@ -1069,7 +1077,7 @@ status. A `not_found` response may add an optional `resource` discriminator
 | 429 | `resource_exhausted` | the active plus deleting subscription capacity is full (`mqlite.ErrSubscriptionLimit`) |
 | 413 | `message_too_large` | a message body over `MaxMessageBytes` (default 1 MiB), or request decoding that exceeds `server.MaxBodyBytes` (default 32 MiB) |
 | 499 | `canceled` | the request context was canceled. A managed Receiver whose own context is still live treats a received 499 as transient and retries the same Receive attempt. Caller cancellation stops Receive retries and cancels handler contexts; `Run` still joins active handlers, renewals, and bounded cleanup settlement before returning. See [consumer stop boundaries](operations.md#consumer-stops-and-host-interruptions). |
-| 503 | `unavailable` | temporary broker unavailability where no write was committed (`mqlite.ErrUnavailable`): graceful broker drain fencing a `Receive` before its first claim round, remote write admission backpressure, or confirmed pre-COMMIT/pre-execution contention exhaustion. The response includes `Retry-After: 1` (also exposed to browser code when CORS is enabled). Callers may retry with backoff; for `Receive`, retry with the **same** `receive_attempt_id`, because this request may itself be replaying a claim whose earlier response was lost. A long poll that had already completed a confirmed empty round instead wakes with `200` and an empty `messages` list. |
+| 503 | `unavailable` | temporary broker unavailability where no write was committed (`mqlite.ErrUnavailable`): graceful broker drain fencing a `Receive` before its first claim round (v0.4.3+), plus remote write admission backpressure and confirmed pre-COMMIT/pre-execution contention exhaustion (`main`, unreleased — v0.4.3 returned `500 internal` on exhausted pre-COMMIT contention). The response includes `Retry-After: 1` (also exposed to browser code when CORS is enabled). Callers may retry with backoff; for `Receive`, retry with the **same** `receive_attempt_id`, because this request may itself be replaying a claim whose earlier response was lost. A long poll that had already completed a confirmed empty round instead wakes with `200` and an empty `messages` list. |
 | 503 | `outcome_unknown` | a remote (Turso/libSQL) write lost its commit acknowledgement — it **may or may not** have applied. **Do not blindly retry**; reconcile messages by `message_id`/dedup, or key operations by their retained public key ID (`mqlite.ErrOutcomeUnknown`). Only occurs against a remote store, never a local file/`:memory:`. |
 | 500 | `internal` | unexpected server error |
 

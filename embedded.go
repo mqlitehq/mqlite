@@ -177,23 +177,25 @@ func embeddedLeaseDeadline(deadlineMs, serverNowMs int64) time.Time {
 }
 
 func (e *Embedded) engineToMessage(queue string, m *engine.Message, serverNowMs int64) *Message {
+	localDeadline := embeddedLeaseDeadline(m.LockedUntilMs, serverNowMs)
 	return &Message{
-		SequenceNumber:   m.SeqNumber,
-		Body:             m.Body,
-		MessageID:        m.MessageID,
-		GroupID:          m.GroupID,
-		CorrelationID:    m.CorrelationID,
-		ReplyTo:          m.ReplyTo,
-		Subject:          m.Subject,
-		ContentType:      m.ContentType,
-		Properties:       m.Properties,
-		DeliveryCount:    m.DeliveryCount,
-		EnqueuedAt:       msToTime(m.EnqueuedAtMs),
-		LockedUntil:      msToTime(m.LockedUntilMs),
-		localLockedUntil: embeddedLeaseDeadline(m.LockedUntilMs, serverNowMs),
-		queue:            queue,
-		lockToken:        m.LockToken,
-		s:                e,
+		SequenceNumber:        m.SeqNumber,
+		Body:                  m.Body,
+		MessageID:             m.MessageID,
+		GroupID:               m.GroupID,
+		CorrelationID:         m.CorrelationID,
+		ReplyTo:               m.ReplyTo,
+		Subject:               m.Subject,
+		ContentType:           m.ContentType,
+		Properties:            m.Properties,
+		DeliveryCount:         m.DeliveryCount,
+		EnqueuedAt:            msToTime(m.EnqueuedAtMs),
+		LockedUntil:           msToTime(m.LockedUntilMs),
+		localLockedUntil:      localDeadline,
+		localLockedUntilUpper: localDeadline,
+		queue:                 queue,
+		lockToken:             m.LockToken,
+		s:                     e,
 	}
 }
 
