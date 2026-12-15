@@ -451,7 +451,10 @@ is terminal. Renew and settlement use separate retry policies.
   attempt became partially or fully invalidated return at most 16 messages per
   round trip rather than falling back to a multi-round-trip interactive claim
   loop; valid live `receive_attempt_id` retries replay their saved tokens in
-  place without claiming new messages (see [turso.md](turso.md)).
+  place without claiming new messages, and the broker re-checks lease expiry
+  before returning any Peek-Lock HTTP `200` response (reclaiming an attempt that
+  crossed its deadline in flight, or returning retryable `503 unavailable` if a
+  lease expires before response write; see [turso.md](turso.md)).
 - **Response** `ReceiveResponse`: `messages` ([Message]) — each carries a
   `lock_token` to settle with (peek-lock mode).
 

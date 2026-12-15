@@ -2088,3 +2088,100 @@ func TestSubscriptionTTLRouteContract(t *testing.T) {
 		t.Fatalf("overflow TTL = %d: %s", overflow.Code, overflow.Body.String())
 	}
 }
+
+func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
+	ctx := context.Background()
+	var clockCalls atomic.Int64
+	var jumpOnCall atomic.Int64
+	var baseNow atomic.Int64
+	baseNow.Store(5_000_000)
+
+	eng, err := engine.Open(ctx, engine.Options{
+		DB:                ":memory:",
+		DisableBackground: true,
+		Now: func() int64 {
+			n := clockCalls.Add(1)
+			if target := jumpOnCall.Load(); target > 0 && n == target {
+				baseNow.Add(4000) // jump past 3000ms lease before response write
+			}
+			return baseNow.Load()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if err := eng.CreateQueue(ctx, "q", engine.QueueConfig{LockDurationMs: 3000}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Send(ctx, "q",
+		engine.OutMessage{MessageID: "m1", Body: []byte("one")},
+		engine.OutMessage{MessageID: "m2", Body: []byte("two")},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	h := server.New(eng, nil).Handler()
+
+	// Normal HTTP 200 PeekLock response must strictly satisfy locked_until_ms > X-Mqlite-Server-Time-Ms.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, wire.PathReceive,
+		strings.NewReader(`{"queue":"q","max_messages":1,"receive_attempt_id":"a1"}`)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("normal receive status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	ts1, err := strconv.ParseInt(rec1.Header().Get(wire.ServerTimeHeader), 10, 64)
+	if err != nil {
+		t.Fatalf("parse server time header: %v", err)
+	}
+	var resp1 wire.ReceiveResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil || len(resp1.Messages) != 1 {
+		t.Fatalf("decode resp1: %+v err=%v", resp1, err)
+	}
+	if resp1.Messages[0].LockedUntilMs <= ts1 {
+		t.Fatalf("HTTP 200 returned expired lease: until=%d server_time=%d", resp1.Messages[0].LockedUntilMs, ts1)
+	}
+
+	// Probe which clock call fires inside writeReceiveResponse (right after e.Receive returns).
+	// Advancing past the 3000ms lock before HTTP write must return 503 unavailable, never 200.
+	got503 := false
+	for offset := int64(1); offset <= 12; offset++ {
+		if _, err := eng.SendOne(ctx, "q", engine.OutMessage{MessageID: fmt.Sprintf("probe-%d", offset), Body: []byte("p")}); err != nil {
+			t.Fatal(err)
+		}
+		jumpOnCall.Store(clockCalls.Load() + offset)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, wire.PathReceive,
+			strings.NewReader(fmt.Sprintf(`{"queue":"q","max_messages":1,"receive_attempt_id":"a-%d"}`, offset))))
+		jumpOnCall.Store(0)
+		if rec.Code == http.StatusServiceUnavailable {
+			var eb wire.ErrorBody
+			_ = json.Unmarshal(rec.Body.Bytes(), &eb)
+			if eb.Code != "unavailable" || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("503 response missing unavailable/Retry-After: code=%q retry=%q", eb.Code, rec.Header().Get("Retry-After"))
+			}
+			got503 = true
+			break
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unexpected status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		ts, err := strconv.ParseInt(rec.Header().Get(wire.ServerTimeHeader), 10, 64)
+		if err != nil {
+			t.Fatalf("parse server time: %v", err)
+		}
+		var rr wire.ReceiveResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &rr); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range rr.Messages {
+			if m.LockedUntilMs <= ts {
+				t.Fatalf("offset=%d returned HTTP 200 with already-expired lease: until=%d server_time=%d", offset, m.LockedUntilMs, ts)
+			}
+		}
+	}
+	if !got503 {
+		t.Fatal("expected at least one injected pre-write expiry jump to return 503 unavailable")
+	}
+}

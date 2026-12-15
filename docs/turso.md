@@ -110,12 +110,20 @@ probes) stay off the write queue on the remaining pool connections. Over
     to an `O(max * RTT)` interactive transaction that stalls the remote writer
     and can expire early leases before returning; callers loop for remaining
     messages. Existing Peek-Lock `receive_attempt_id` retries also use a single
-    remote write round trip after the read probe: while every saved lease is
-    still validly owned, that round trip replays the exact original tokens and
-    deadlines without claiming new work; once any saved lease expires, settles,
-    or loses ownership, it atomically clears the stale attempt row (leaving any
-    other still-live leases untouched) and claims a fresh bounded batch (up to
-    16) under the same `receive_attempt_id`. Only a lowered response-size budget
+    remote write round trip after the read probe (concurrent retries sharing the
+    same `(queue, receive_attempt_id)` coalesce behind one leader write and
+    verify/replay the live batch in parallel on the read pool): while every saved
+    lease is still validly owned at return time, that round trip replays the
+    exact original tokens and deadlines (or the live renewed deadline if a `Renew`
+    already extended past the original deadline) without claiming new work; once
+    any saved lease expires (including across the storage round trip itself),
+    settles, or loses ownership, it atomically clears the stale attempt row
+    (leaving any other still-live leases untouched) and claims a fresh bounded
+    batch (up to 16) under the same `receive_attempt_id`. Before writing an HTTP
+    `200` Peek-Lock response, the broker also verifies every returned
+    `locked_until_ms` is strictly greater than `X-Mqlite-Server-Time-Ms` (and
+    returns retryable `503 unavailable` rather than delivering an already-expired
+    lock). Only a lowered response-size budget
     too small for two worst-case messages, a `ReceiveAndDelete` call, or a
     legacy/fallback replay uses the interactive transactional path (and any
     fallback that clears a stale Peek-Lock attempt re-enters the bounded 1-RTT

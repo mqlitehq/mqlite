@@ -102,10 +102,12 @@ func (s *Server) Handler() http.Handler {
 	}))
 }
 
+type serverTimeWriterKey struct{}
+
 func (s *Server) withServerTime(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		timed := &serverTimeResponseWriter{ResponseWriter: w, now: s.serverTimeMs, started: time.Now()}
-		next.ServeHTTP(timed, r)
+		next.ServeHTTP(timed, r.WithContext(context.WithValue(r.Context(), serverTimeWriterKey{}, timed)))
 		// net/http sends an implicit 200 when a handler returns without writing.
 		// Set its observation before the outer handler returns as well.
 		timed.stamp()
@@ -114,9 +116,18 @@ func (s *Server) withServerTime(next http.Handler) http.Handler {
 
 type serverTimeResponseWriter struct {
 	http.ResponseWriter
-	now     func() int64
-	started time.Time
-	written bool
+	now           func() int64
+	started       time.Time
+	written       bool
+	pinned        bool
+	pinnedNow     int64
+	pinnedElapsed int64
+}
+
+func (w *serverTimeResponseWriter) pinServerTime(nowMs int64, elapsedMs int64) {
+	w.pinned = true
+	w.pinnedNow = nowMs
+	w.pinnedElapsed = elapsedMs
 }
 
 // Unwrap lets http.ResponseController reach optional capabilities implemented
@@ -130,6 +141,11 @@ func (w *serverTimeResponseWriter) stamp() {
 		return
 	}
 	w.written = true
+	if w.pinned {
+		w.Header().Set(wire.ServerElapsedHeader, strconv.FormatInt(w.pinnedElapsed, 10))
+		w.Header().Set(wire.ServerTimeHeader, strconv.FormatInt(w.pinnedNow, 10))
+		return
+	}
 	// Floor before sampling the lifecycle wall clock. This is a lower bound on
 	// work already done when that clock is read, so subtracting it cannot remove
 	// response transport time from a client's uncertainty budget. Never derive
@@ -718,11 +734,7 @@ func (s *Server) handleReceive(w http.ResponseWriter, r *http.Request) {
 	if len(msgs) == 0 {
 		logQuiet(w) // empty receive / idle long-poll → demote to Debug
 	}
-	resp := wire.ReceiveResponse{Messages: make([]wire.Message, len(msgs))}
-	for i, m := range msgs {
-		resp.Messages[i] = wire.FromEngineMessage(m)
-	}
-	writeJSON(w, resp)
+	s.writeReceiveResponse(w, r, msgs, engine.ReceiveMode(req.ReceiveMode) == engine.PeekLock)
 }
 
 func (s *Server) handleReceiveDeferred(w http.ResponseWriter, r *http.Request) {
@@ -738,11 +750,40 @@ func (s *Server) handleReceiveDeferred(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logf(w, "msgs", len(msgs))
+	s.writeReceiveResponse(w, r, msgs, true)
+}
+
+func (s *Server) writeReceiveResponse(w http.ResponseWriter, r *http.Request, msgs []*engine.Message, checkLease bool) {
 	resp := wire.ReceiveResponse{Messages: make([]wire.Message, len(msgs))}
 	for i, m := range msgs {
 		resp.Messages[i] = wire.FromEngineMessage(m)
 	}
-	writeJSON(w, resp)
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if checkLease && len(msgs) > 0 {
+		var elapsedMs int64
+		tw, hasTW := r.Context().Value(serverTimeWriterKey{}).(*serverTimeResponseWriter)
+		if hasTW && !tw.started.IsZero() {
+			if d := time.Since(tw.started); d > 0 {
+				elapsedMs = d.Milliseconds()
+			}
+		}
+		nowMs := s.serverTimeMs()
+		for _, m := range msgs {
+			if m.LockedUntilMs <= nowMs {
+				s.fail(w, fmt.Errorf("%w: delivery lease expired before response write", engine.ErrUnavailable))
+				return
+			}
+		}
+		if hasTW {
+			tw.pinServerTime(nowMs, elapsedMs)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(append(payload, '\n'))
 }
 
 // settleOK runs a settle action. A lost/expired lock is a distinct, typed error
