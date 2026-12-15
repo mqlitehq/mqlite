@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -327,6 +329,9 @@ func (e *Engine) applyFastReceiveResult(plan *receiveFastPlan, tokens []string, 
 	}
 	if redelivered > 0 {
 		e.recordMessage(plan.queue.name, "redelivered", redelivered, epoch)
+	}
+	if hasExpiredPeekLockLease(msgs, e.now()) {
+		return nil, true, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
 	}
 	return msgs, true, nil
 }
@@ -870,27 +875,221 @@ func buildAttemptPipelineStmt(q queueRow, count int, attemptID, attemptBlob stri
 	return libsqlcompat.PipelineStmt{Batch: steps}, tokens, true
 }
 
-// tryFastReceiveAttemptRemote atomically handles an existing PeekLock
-// receive_attempts record in 1 remote write RTT:
-//   - If every saved lease is still validly owned at tx `now`, replays the exact
-//     original batch (tokens and original deadlines) without claiming new work.
-//   - If any saved lease expired, was settled, or lost ownership, CAS-deletes
-//     the stale attempt row and claims up to wantK (<= 16) fresh messages under
-//     the same AttemptID in the same SQLite transaction.
-func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, max, activeCount int, attemptID, attemptBlob string) ([]*Message, bool, error) {
+type attemptFlightKey struct {
+	queue     string
+	attemptID string
+	mode      ReceiveMode
+}
+
+type attemptFlight struct {
+	done       chan struct{}
+	replayBlob string
+}
+
+type attemptRemoteOutcome uint8
+
+const (
+	attemptRemoteNotHandled attemptRemoteOutcome = iota
+	attemptRemoteDone
+	attemptRemoteReplayExpired
+)
+
+func (e *Engine) acquireAttemptFlight(ctx context.Context, key attemptFlightKey) (flight *attemptFlight, leader bool, err error) {
+	for {
+		e.attemptFlightMu.Lock()
+		existing, ok := e.attemptFlights[key]
+		if !ok {
+			f := &attemptFlight{done: make(chan struct{})}
+			e.attemptFlights[key] = f
+			e.attemptFlightMu.Unlock()
+			return f, true, nil
+		}
+		e.attemptFlightMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing, false, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+}
+
+func (e *Engine) releaseAttemptFlight(key attemptFlightKey, f *attemptFlight, replayBlob string) {
+	f.replayBlob = replayBlob
+	e.attemptFlightMu.Lock()
+	if e.attemptFlights[key] == f {
+		delete(e.attemptFlights, key)
+	}
+	e.attemptFlightMu.Unlock()
+	close(f.done)
+}
+
+func hasExpiredPeekLockLease(msgs []*Message, now int64) bool {
+	for _, m := range msgs {
+		if m != nil && m.LockedUntilMs <= now {
+			return true
+		}
+	}
+	return false
+}
+
+func minStoredLeaseDeadline(leases []storedReceiveLease) int64 {
+	var minDeadline int64
+	for i, l := range leases {
+		if i == 0 || l.LockedUntilMs < minDeadline {
+			minDeadline = l.LockedUntilMs
+		}
+	}
+	return minDeadline
+}
+
+func encodeCompactPeekLockAttempt(msgs []*Message) (string, bool) {
+	if len(msgs) == 0 || len(msgs) > maxFastAttemptLeases {
+		return "", false
+	}
+	leases := make([]storedReceiveLease, len(msgs))
+	for i, m := range msgs {
+		if m == nil || m.SeqNumber <= 0 || m.LockToken == "" || m.LockedUntilMs <= 0 {
+			return "", false
+		}
+		leases[i] = storedReceiveLease{
+			SeqNumber:     m.SeqNumber,
+			LockToken:     m.LockToken,
+			LockedUntilMs: m.LockedUntilMs,
+		}
+	}
+	sort.Slice(leases, func(i, j int) bool { return leases[i].SeqNumber < leases[j].SeqNumber })
+	raw, err := json.Marshal(storedReceiveAttempt{
+		Version: receiveAttemptFormatVersion,
+		Mode:    PeekLock,
+		Leases:  leases,
+	})
+	if err != nil || len(raw) > maxFastAttemptBlobBytes {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func finalizeReplayBatch(stored storedReceiveAttempt, actual map[int64]*Message, returnNow int64) ([]*Message, bool) {
+	if len(actual) != len(stored.Leases) {
+		return nil, false
+	}
+	out := make([]*Message, len(stored.Leases))
+	for i, lease := range stored.Leases {
+		msg, exists := actual[lease.SeqNumber]
+		if !exists || msg.LockToken != lease.LockToken || msg.LockedUntilMs <= returnNow {
+			return nil, false
+		}
+		// Preserve the deadline observed in the original response while it is still
+		// strictly in the future at return time. If the holder already renewed past
+		// the original deadline, expose the live renewed deadline so the broker never
+		// delivers an already-expired timestamp for an owned lease.
+		if lease.LockedUntilMs > returnNow {
+			msg.LockedUntilMs = lease.LockedUntilMs
+		}
+		out[i] = msg
+	}
+	return out, true
+}
+
+// tryFastReplayAttemptRemoteRead verifies and replays an existing live PeekLock
+// receive_attempts record on the remote read pool without contending on the
+// single-writer admission lock. It re-checks actual lease expiry at return time
+// so an attempt crossing its deadline during the remote RTT is never returned.
+func (e *Engine) tryFastReplayAttemptRemoteRead(ctx context.Context, q queueRow, attemptID, attemptBlob string) ([]*Message, attemptRemoteOutcome, error) {
 	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) || !utf8.ValidString(attemptID) || !utf8.ValidString(attemptBlob) {
-		return nil, false, nil
+		return nil, attemptRemoteNotHandled, nil
 	}
 	stored, expectedBySeq, ok := parseFastAttemptLeases(attemptBlob)
 	if !ok {
-		return nil, false, nil
+		return nil, attemptRemoteNotHandled, nil
+	}
+	if minStoredLeaseDeadline(stored.Leases) <= e.now() {
+		return nil, attemptRemoteNotHandled, nil
+	}
+	leaseCount := len(stored.Leases)
+	inPlaceholders := make([]string, leaseCount)
+	for i := range stored.Leases {
+		inPlaceholders[i] = "?"
+	}
+	replaySQL := `SELECT ` + remoteClaimResultColumns + `, lock_token FROM messages
+		WHERE queue=? AND state='locked' AND locked_until>?
+		  AND EXISTS (SELECT 1 FROM queues q
+		               WHERE q.name=? AND q.lifecycle_state='active'
+		                 AND (q.expires_at=0 OR q.expires_at>?))
+		  AND EXISTS (SELECT 1 FROM receive_attempts ra
+		               WHERE ra.queue=? AND ra.attempt_id=? AND ra.response=? AND ra.expires_at>?)
+		  AND id IN (` + strings.Join(inPlaceholders, ",") + `)`
+	var readNow int64
+	sr, handled, err := e.db.pipelineRead(ctx, func() libsqlcompat.PipelineStmt {
+		readNow = e.now()
+		args := make([]any, 0, 8+leaseCount)
+		args = append(args,
+			q.name, readNow,
+			q.name, readNow,
+			q.name, attemptID, attemptBlob, readNow,
+		)
+		for _, lease := range stored.Leases {
+			args = append(args, lease.SeqNumber)
+		}
+		return libsqlcompat.PipelineStmt{
+			SQL:      replaySQL,
+			Args:     args,
+			WantRows: true,
+		}
+	})
+	if !handled {
+		return nil, attemptRemoteNotHandled, nil
+	}
+	if err != nil {
+		return nil, attemptRemoteDone, err
+	}
+	if len(sr.Rows) != leaseCount {
+		return nil, attemptRemoteNotHandled, nil
+	}
+	actual := make(map[int64]*Message, len(sr.Rows))
+	for _, row := range sr.Rows {
+		msg, derr := decodeReplayPipelineRow(row)
+		if derr != nil {
+			return nil, attemptRemoteDone, derr
+		}
+		lease, exists := expectedBySeq[msg.SeqNumber]
+		if !exists || msg.LockToken != lease.LockToken {
+			return nil, attemptRemoteNotHandled, nil
+		}
+		actual[msg.SeqNumber] = msg
+	}
+	returnNow := e.now()
+	if out, stillLive := finalizeReplayBatch(stored, actual, returnNow); stillLive {
+		return out, attemptRemoteDone, nil
+	}
+	// Every row was still validly owned at readNow, but at least one lease crossed
+	// its deadline before the read RTT returned. Signal expiry so the caller runs
+	// the bounded stale-attempt reclaim immediately instead of delivering dead locks.
+	return nil, attemptRemoteReplayExpired, nil
+}
+
+// tryFastReceiveAttemptRemote atomically handles an existing PeekLock
+// receive_attempts record in 1 remote write RTT:
+//   - If every saved lease is still validly owned at tx `now` AND still live at
+//     return time, replays the exact original batch without claiming new work.
+//   - If any saved lease expired, was settled, or lost ownership, CAS-deletes
+//     the stale attempt row and claims up to wantK (<= 16) fresh messages under
+//     the same AttemptID in the same SQLite transaction.
+func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, max, activeCount int, attemptID, attemptBlob string) ([]*Message, attemptRemoteOutcome, string, error) {
+	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) || !utf8.ValidString(attemptID) || !utf8.ValidString(attemptBlob) {
+		return nil, attemptRemoteNotHandled, "", nil
+	}
+	stored, expectedBySeq, ok := parseFastAttemptLeases(attemptBlob)
+	if !ok {
+		return nil, attemptRemoteNotHandled, "", nil
 	}
 	wantK := 1
 	if activeCount > 0 {
 		var canFast bool
 		wantK, canFast = e.fastReceiveClaimCount(q, max, activeCount)
 		if !canFast {
-			return nil, false, nil
+			return nil, attemptRemoteNotHandled, "", nil
 		}
 	}
 
@@ -910,15 +1109,15 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 		return stmt, true
 	})
 	if !handled {
-		return nil, false, nil
+		return nil, attemptRemoteNotHandled, "", nil
 	}
 	if err != nil {
-		return nil, true, err
+		return nil, attemptRemoteDone, "", err
 	}
 
 	wantSteps := wantK + 5
 	if len(sr.BatchRows) != wantSteps {
-		return nil, true, unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt batch returned %d steps, want %d", len(sr.BatchRows), wantSteps))
+		return nil, attemptRemoteDone, "", unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt batch returned %d steps, want %d", len(sr.BatchRows), wantSteps))
 	}
 
 	claimed := make([]*Message, 0, wantK)
@@ -928,11 +1127,11 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 			break
 		}
 		if len(stepRows) != 1 {
-			return nil, true, unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt claim step %d returned %d rows", i, len(stepRows)))
+			return nil, attemptRemoteDone, "", unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt claim step %d returned %d rows", i, len(stepRows)))
 		}
 		m, derr := decodeClaimedPipelineRow(stepRows[0], tokens[i])
 		if derr != nil {
-			return nil, true, derr
+			return nil, attemptRemoteDone, "", derr
 		}
 		claimed = append(claimed, m)
 	}
@@ -940,14 +1139,14 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 	replayRows := sr.BatchRows[2]
 	if len(replayRows) == len(stored.Leases) {
 		if len(claimed) > 0 {
-			return nil, true, unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt both replayed and claimed rows"))
+			return nil, attemptRemoteDone, "", unknownRemoteWrite(fmt.Errorf("mqlite: pipelined attempt both replayed and claimed rows"))
 		}
 		actual := make(map[int64]*Message, len(replayRows))
 		allMatch := true
 		for _, row := range replayRows {
 			msg, derr := decodeReplayPipelineRow(row)
 			if derr != nil {
-				return nil, true, derr
+				return nil, attemptRemoteDone, "", derr
 			}
 			lease, exists := expectedBySeq[msg.SeqNumber]
 			if !exists || msg.LockToken != lease.LockToken || msg.LockedUntilMs <= usedNow {
@@ -957,19 +1156,15 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 			actual[msg.SeqNumber] = msg
 		}
 		if allMatch && len(actual) == len(stored.Leases) {
-			out := make([]*Message, len(stored.Leases))
-			for i, lease := range stored.Leases {
-				msg := actual[lease.SeqNumber]
-				// Preserve the deadline observed in the original response.
-				msg.LockedUntilMs = lease.LockedUntilMs
-				out[i] = msg
+			if out, stillLive := finalizeReplayBatch(stored, actual, e.now()); stillLive {
+				return out, attemptRemoteDone, attemptBlob, nil
 			}
-			return out, true, nil
+			return nil, attemptRemoteReplayExpired, "", nil
 		}
 	}
 
 	if len(claimed) == 0 {
-		return nil, false, nil
+		return nil, attemptRemoteNotHandled, "", nil
 	}
 	e.recordMessage(q.name, "delivered", int64(len(claimed)), epoch)
 	var redelivered int64
@@ -981,7 +1176,11 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 	if redelivered > 0 {
 		e.recordMessage(q.name, "redelivered", redelivered, epoch)
 	}
-	return claimed, true, nil
+	if hasExpiredPeekLockLease(claimed, e.now()) {
+		return nil, attemptRemoteDone, "", fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
+	}
+	replayBlob, _ := encodeCompactPeekLockAttempt(claimed)
+	return claimed, attemptRemoteDone, replayBlob, nil
 }
 
 // loadQueueRemote loads one queue metadata row on remote HTTP/Hrana via an

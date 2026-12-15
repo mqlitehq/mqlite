@@ -46,6 +46,9 @@ type Engine struct {
 	warmMu  sync.Mutex
 	warming map[string]*routeWarmCall // deduplicates cold remote route warm-ups per address
 
+	attemptFlightMu sync.Mutex
+	attemptFlights  map[attemptFlightKey]*attemptFlight // deduplicates concurrent remote same-AttemptID claims/reclaims
+
 	filterMu    sync.Mutex              // guards filterCache
 	filterCache map[string]*filterEntry // compiled subscription filters, keyed by subscription
 
@@ -158,6 +161,7 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		qcache:           map[string]queueRow{},
 		tcache:           map[string][]target{},
 		warming:          map[string]*routeWarmCall{},
+		attemptFlights:   map[attemptFlightKey]*attemptFlight{},
 		filterCache:      map[string]*filterEntry{},
 		maxMsgBytes:      maxMsg,
 		maxSubscriptions: maxSubscriptions,

@@ -65,100 +65,116 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 		out          []*Message
 		staleCleared bool
 		refreshed    = q
+		wasReplay    bool
 	)
-	err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
-		// A remote transaction callback may be replayed after a definite failed
-		// statement or commit. Never retain output or refreshed metadata from a
-		// previous transaction attempt.
-		out = nil
-		staleCleared = false
-		current := q
-		refreshed = q
-		claimNow := e.now()
-		first, err := e.claimFirstTx(ctx, tx, current, attemptID, claimNow)
-		if err != nil {
-			return err
-		}
-		var msgs []*Message
-		if first != nil {
-			limit := max
-			if deferRemoteReclaim {
-				// Avoid O(max * RTT) sequential claimOneTx round trips if a
-				// remote fallback races past an expiring attempt record.
-				limit = 1
-			}
-			msgs, err = e.claimUpToLiveTxFrom(ctx, tx, current, limit, mode, first)
-		} else {
-			// The fenced UPDATE returning zero can mean replay, stale cached
-			// configuration, an empty queue, or a deleted/expired queue. Classify
-			// only after the UPDATE has established write intent, so these reads
-			// cannot create a deferred read snapshot that later fails to upgrade.
-			current, err = e.readQueueTx(ctx, tx, q.name)
+	for attemptPass := 0; attemptPass < 2; attemptPass++ {
+		err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
+			// A remote transaction callback may be replayed after a definite failed
+			// statement or commit. Never retain output or refreshed metadata from a
+			// previous transaction attempt.
+			out = nil
+			staleCleared = false
+			wasReplay = false
+			current := q
+			refreshed = q
+			claimNow := e.now()
+			first, err := e.claimFirstTx(ctx, tx, current, attemptID, claimNow)
 			if err != nil {
 				return err
 			}
-			refreshed = current
-			if err := queueLiveAt(current, e.now()); err != nil {
+			var msgs []*Message
+			if first != nil {
+				limit := max
+				if deferRemoteReclaim {
+					// Avoid O(max * RTT) sequential claimOneTx round trips if a
+					// remote fallback races past an expiring attempt record.
+					limit = 1
+				}
+				msgs, err = e.claimUpToLiveTxFrom(ctx, tx, current, limit, mode, first)
+			} else {
+				// The fenced UPDATE returning zero can mean replay, stale cached
+				// configuration, an empty queue, or a deleted/expired queue. Classify
+				// only after the UPDATE has established write intent, so these reads
+				// cannot create a deferred read snapshot that later fails to upgrade.
+				current, err = e.readQueueTx(ctx, tx, q.name)
+				if err != nil {
+					return err
+				}
+				refreshed = current
+				if err := queueLiveAt(current, e.now()); err != nil {
+					return err
+				}
+				// Use the same instant as the UPDATE guard. If a live attempt caused
+				// that statement to return zero, advancing the clock here must not
+				// turn the same transaction into an empty response.
+				replay, state, lookupErr := e.lookupAttempt(ctx, tx, q.name, attemptID, mode, claimNow)
+				if lookupErr != nil {
+					return lookupErr
+				}
+				if state == attemptReplayable {
+					out = replay
+					wasReplay = true
+					return nil
+				}
+				// A stale lease-bearing attempt is removed in this transaction. On a
+				// remote HTTP backend with batch PeekLock, commit only the stale-row
+				// deletion and let the caller re-enter the bounded 1-RTT fast claim
+				// path instead of running an O(max * RTT) interactive claim loop.
+				if state == attemptInvalidated && deferRemoteReclaim {
+					staleCleared = true
+					return nil
+				}
+				// Otherwise claim immediately with the same attempt ID instead of
+				// returning an empty response that could be mistaken for a definite
+				// replay result.
+				if state == attemptMissing && claimConfigEqual(q, current) {
+					return nil
+				}
+				limit := max
+				if deferRemoteReclaim {
+					limit = 1
+				}
+				msgs, err = e.claimUpToLiveTx(ctx, tx, current, limit, mode)
+			}
+			if err != nil {
 				return err
 			}
-			// Use the same instant as the UPDATE guard. If a live attempt caused
-			// that statement to return zero, advancing the clock here must not
-			// turn the same transaction into an empty response.
-			replay, state, lookupErr := e.lookupAttempt(ctx, tx, q.name, attemptID, mode, claimNow)
-			if lookupErr != nil {
-				return lookupErr
+			if len(msgs) > 0 {
+				// Preserve the existing attempt lifetime for both modes. Peek-Lock
+				// needs it to cover the lease; ReceiveAndDelete has historically used
+				// the same queue-scoped replay window even though it grants no lease.
+				ttl := current.lockDurationMs
+				if ttl < recvAttemptTTLFloorMs {
+					ttl = recvAttemptTTLFloorMs
+				}
+				now := e.now()
+				if err := queueLiveAt(current, now); err != nil {
+					return err
+				}
+				expires := boundedDeadlineMs(now, ttl, current.expiresAtMs)
+				if err := storeAttempt(ctx, tx, current.name, attemptID, mode, msgs, now, expires); err != nil {
+					return err
+				}
 			}
-			if state == attemptReplayable {
-				out = replay
-				return nil
-			}
-			// A stale lease-bearing attempt is removed in this transaction. On a
-			// remote HTTP backend with batch PeekLock, commit only the stale-row
-			// deletion and let the caller re-enter the bounded 1-RTT fast claim
-			// path instead of running an O(max * RTT) interactive claim loop.
-			if state == attemptInvalidated && deferRemoteReclaim {
-				staleCleared = true
-				return nil
-			}
-			// Otherwise claim immediately with the same attempt ID instead of
-			// returning an empty response that could be mistaken for a definite
-			// replay result.
-			if state == attemptMissing && claimConfigEqual(q, current) {
-				return nil
-			}
-			limit := max
-			if deferRemoteReclaim {
-				limit = 1
-			}
-			msgs, err = e.claimUpToLiveTx(ctx, tx, current, limit, mode)
-		}
+			out = msgs
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, false, q, err
 		}
-		if len(msgs) > 0 {
-			// Preserve the existing attempt lifetime for both modes. Peek-Lock
-			// needs it to cover the lease; ReceiveAndDelete has historically used
-			// the same queue-scoped replay window even though it grants no lease.
-			ttl := current.lockDurationMs
-			if ttl < recvAttemptTTLFloorMs {
-				ttl = recvAttemptTTLFloorMs
+		if mode == PeekLock && len(out) > 0 && hasExpiredPeekLockLease(out, e.now()) {
+			if wasReplay && attemptPass == 0 {
+				// The replay was still valid inside the transaction but crossed its
+				// deadline before returning. Re-run once at e.now() to invalidate the
+				// expired attempt and reclaim fresh leases instead of returning dead ones.
+				q = refreshed
+				continue
 			}
-			now := e.now()
-			if err := queueLiveAt(current, now); err != nil {
-				return err
-			}
-			expires := boundedDeadlineMs(now, ttl, current.expiresAtMs)
-			if err := storeAttempt(ctx, tx, current.name, attemptID, mode, msgs, now, expires); err != nil {
-				return err
-			}
+			return nil, false, refreshed, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
 		}
-		out = msgs
-		return nil
-	})
-	if err != nil {
-		return nil, false, q, err
+		return out, staleCleared, refreshed, nil
 	}
-	return out, staleCleared, refreshed, nil
+	return nil, false, refreshed, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
 }
 
 // claimConfigEqual compares only metadata consumed by the claim statement. A
@@ -257,9 +273,12 @@ func (e *Engine) lookupAttempt(ctx context.Context, tx *txn, queue, attemptID st
 		msgs := make([]*Message, len(stored.Leases))
 		for i, lease := range stored.Leases {
 			msg := actual[lease.SeqNumber]
-			// Preserve the deadline observed in the original response. A Renew may
-			// have extended the row since then, but replay remains the same response.
-			msg.LockedUntilMs = lease.LockedUntilMs
+			// Preserve the deadline observed in the original response while still
+			// strictly live. If Renew extended the row past the original deadline,
+			// expose the live renewed deadline rather than an expired timestamp.
+			if lease.LockedUntilMs > now {
+				msg.LockedUntilMs = lease.LockedUntilMs
+			}
 			msgs[i] = msg
 		}
 		return msgs, attemptReplayable, nil

@@ -540,14 +540,40 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 		if !hasAttempt && activeCount == 0 {
 			return nil, nil
 		}
+		flightKey := attemptFlightKey{queue: q.name, attemptID: attemptID, mode: mode}
 		if !hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
 			if wantK, ok := e.fastReceiveClaimCount(q, max, activeCount); ok {
-				msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, attemptID)
-				if err != nil {
-					return nil, err
+				flight, leader, ferr := e.acquireAttemptFlight(ctx, flightKey)
+				if ferr != nil {
+					return nil, ferr
 				}
-				if handled && len(msgs) > 0 {
-					return msgs, nil
+				if leader {
+					var (
+						msgs       []*Message
+						handled    bool
+						replayBlob string
+					)
+					func() {
+						defer func() { e.releaseAttemptFlight(flightKey, flight, replayBlob) }()
+						msgs, handled, err = e.tryFastReceiveRemote(ctx, q, wantK, attemptID)
+						if err == nil && handled && len(msgs) > 0 {
+							replayBlob, _ = encodeCompactPeekLockAttempt(msgs)
+						}
+					}()
+					if err != nil {
+						return nil, err
+					}
+					if handled && len(msgs) > 0 {
+						return msgs, nil
+					}
+				} else if flight.replayBlob != "" {
+					msgs, rOut, rerr := e.tryFastReplayAttemptRemoteRead(ctx, q, attemptID, flight.replayBlob)
+					if rerr != nil {
+						return nil, rerr
+					}
+					if rOut == attemptRemoteDone {
+						return msgs, nil
+					}
 				}
 				// Re-probe before opening a write tx so a lost consumer race
 				// re-parks cleanly without acquiring the remote writer, or
@@ -562,18 +588,60 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 			}
 		}
 		if hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
-			// Up to two passes: the first handles live replay or atomic stale-attempt
-			// CAS-delete + bounded claim in 1 write RTT; the second covers a
-			// concurrent caller replacing the stale attempt with a fresh batch.
+			// Up to two passes: coalesce concurrent retries for the same
+			// (queue, attemptID) so one leader executes the 1-RTT live-replay /
+			// CAS-delete + bounded-reclaim write batch while concurrent siblings
+			// verify and replay the resulting live batch in parallel on the read pool.
 			prevBlob := ""
 			for pass := 0; pass < 2 && hasAttempt && attemptBlob != "" && attemptBlob != prevBlob; pass++ {
 				prevBlob = attemptBlob
-				msgs, handled, err := e.tryFastReceiveAttemptRemote(ctx, q, max, activeCount, attemptID, attemptBlob)
-				if err != nil {
-					return nil, err
+				flight, leader, ferr := e.acquireAttemptFlight(ctx, flightKey)
+				if ferr != nil {
+					return nil, ferr
 				}
-				if handled {
-					return msgs, nil
+				if !leader {
+					if flight.replayBlob != "" {
+						msgs, rOut, rerr := e.tryFastReplayAttemptRemoteRead(ctx, q, attemptID, flight.replayBlob)
+						if rerr != nil {
+							return nil, rerr
+						}
+						if rOut == attemptRemoteDone {
+							return msgs, nil
+						}
+					}
+				} else {
+					var (
+						msgs         []*Message
+						writeOutcome attemptRemoteOutcome
+						replayBlob   string
+						werr         error
+					)
+					func() {
+						defer func() { e.releaseAttemptFlight(flightKey, flight, replayBlob) }()
+						reclaimActive := activeCount
+						msgs, writeOutcome, replayBlob, werr = e.tryFastReceiveAttemptRemote(ctx, q, max, reclaimActive, attemptID, attemptBlob)
+						if werr == nil && writeOutcome == attemptRemoteReplayExpired {
+							// Replay was still live at usedNow but crossed its deadline
+							// during the remote RTT. Re-run once immediately at e.now()
+							// to CAS-delete the now-expired row and reclaim fresh leases.
+							if max > reclaimActive {
+								reclaimActive = max
+							}
+							msgs, writeOutcome, replayBlob, werr = e.tryFastReceiveAttemptRemote(ctx, q, max, reclaimActive, attemptID, attemptBlob)
+						}
+						if werr != nil || writeOutcome != attemptRemoteDone {
+							replayBlob = ""
+						}
+					}()
+					if werr != nil {
+						return nil, werr
+					}
+					if writeOutcome == attemptRemoteDone {
+						return msgs, nil
+					}
+					if writeOutcome == attemptRemoteReplayExpired {
+						return nil, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
+					}
 				}
 				activeCount, attemptBlob, hasAttempt, err = e.remoteProbeQueueActive(ctx, q.name, attemptID)
 				if err != nil {
@@ -622,11 +690,22 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 					}
 				}
 			} else if attemptBlob != "" {
-				msgs, handled, err := e.tryFastReceiveAttemptRemote(ctx, refreshed, max, activeCount, attemptID, attemptBlob)
+				msgs, rOut, err := e.tryFastReplayAttemptRemoteRead(ctx, refreshed, attemptID, attemptBlob)
 				if err != nil {
 					return nil, err
 				}
-				if handled {
+				if rOut == attemptRemoteDone {
+					return msgs, nil
+				}
+				reclaimActive := activeCount
+				if rOut == attemptRemoteReplayExpired && reclaimActive < max {
+					reclaimActive = max
+				}
+				msgs, wOut, _, err := e.tryFastReceiveAttemptRemote(ctx, refreshed, max, reclaimActive, attemptID, attemptBlob)
+				if err != nil {
+					return nil, err
+				}
+				if wOut == attemptRemoteDone {
 					return msgs, nil
 				}
 			}
