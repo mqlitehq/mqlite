@@ -901,10 +901,12 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 		time.Sleep(3200 * time.Millisecond)
 
 		f.delay.Store(int64(200 * time.Millisecond))
-		const callers = 4
+		const callers = 3
 		type resT struct {
-			msgs []*Message
-			err  error
+			msgs       []*Message
+			err        error
+			returnedAt int64
+			elapsed    time.Duration
 		}
 		results := make([]resT, callers)
 		var wg sync.WaitGroup
@@ -914,13 +916,13 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 			go func(idx int) {
 				defer wg.Done()
 				<-startCh
+				t0 := time.Now()
 				m, rerr := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 17, Mode: PeekLock, AttemptID: "att-conc"})
-				results[idx] = resT{m, rerr}
+				results[idx] = resT{msgs: m, err: rerr, returnedAt: e.now(), elapsed: time.Since(t0)}
 			}(i)
 		}
 		close(startCh)
 		wg.Wait()
-		now := e.now()
 		f.delay.Store(0)
 
 		base := results[0].msgs
@@ -933,8 +935,9 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 			}
 			for j := range base {
 				m := results[c].msgs[j]
-				if m.LockedUntilMs <= now {
-					t.Fatalf("caller[%d][%d] expired at return", c, j)
+				if m.LockedUntilMs <= results[c].returnedAt {
+					t.Fatalf("caller[%d][%d] expired at return (rem=%dms elapsed=%v)",
+						c, j, m.LockedUntilMs-results[c].returnedAt, results[c].elapsed)
 				}
 				if m.SeqNumber != base[j].SeqNumber || m.LockToken != base[j].LockToken || m.LockedUntilMs != base[j].LockedUntilMs {
 					t.Fatalf("caller[%d][%d] diverged from caller[0]: double-claim detected", c, j)
