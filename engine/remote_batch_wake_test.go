@@ -2287,4 +2287,251 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("short_lease_deterministic_clock_slow_retry_budget", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		var clock atomic.Int64
+		clock.Store(10_000_000)
+		var mode, chunks, busy atomic.Int64
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			isPick := bytes.Contains(body, []byte("state='deferred'")) && bytes.Contains(body, []byte("delivery_count=delivery_count+1"))
+			ph := mode.Load()
+			if ph > 0 && isPick {
+				idx := chunks.Add(1)
+				// ph==1 ("once"): reject attempt 2 once (+600ms), then let attempt 3 succeed (+600ms).
+				// ph==2 ("recover"): reject attempts 2..6 (+600ms each); attempt 7 would succeed (+600ms).
+				if (ph == 1 && idx == 2) || (ph == 2 && idx >= 2 && idx <= 6) {
+					busy.Add(1)
+					clock.Add(600)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"results":[{"type":"error","error":{"message":"database is locked","code":"SQLITE_BUSY"}},{"type":"ok","response":{"type":"close"}}]}`))
+					return
+				}
+				if idx > 1 {
+					clock.Add(600)
+				}
+			}
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.server.URL+r.URL.RequestURI(), bytes.NewReader(body))
+			req.Header = r.Header.Clone()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		defer proxy.Close()
+
+		e, err := Open(ctx, Options{
+			DB:                      "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0",
+			DisableBackground:       true,
+			PreserveUnexpiredLeases: true,
+			Now:                     clock.Load,
+			Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+
+		// 1. Short 3s lease proactive cap + AttemptID replay under deterministic clock.
+		if err := e.CreateQueue(ctx, "qshort", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		big := bytes.Repeat([]byte("S"), 1<<20)
+		bigBodies := make([][]byte, 10)
+		for i := range bigBodies {
+			bigBodies[i] = big
+		}
+		seedDirect(t, f, "qshort", "active", 0, clock.Load(), bigBodies, "sh")
+		f.maxBatchResponseBytes.Store(13 << 20)
+		b1, err := e.Receive(ctx, "qshort", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-short"})
+		if err != nil || len(b1) != 7 {
+			t.Fatalf("short-lease proactive cap: len=%d err=%v, want 7", len(b1), err)
+		}
+		clock.Add(500)
+		rep1, err := e.Receive(ctx, "qshort", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-short"})
+		if err != nil || len(rep1) != 7 || rep1[0].LockToken != b1[0].LockToken {
+			t.Fatalf("short-lease replay: len=%d err=%v", len(rep1), err)
+		}
+		f.maxBatchResponseBytes.Store(0)
+
+		// 2. Single 600ms busy rejection on chunk 1 recovers within half-lease -> returns all 17/17.
+		if err := e.CreateQueue(ctx, "qonce", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		smallBodies := make([][]byte, 17)
+		for i := range smallBodies {
+			smallBodies[i] = []byte("ok")
+		}
+		seqsOnce := seedDirect(t, f, "qonce", "deferred", 1, clock.Load(), smallBodies, "on")
+		chunks.Store(0)
+		busy.Store(0)
+		mode.Store(1)
+		gotOnce, err := e.ReceiveDeferred(ctx, "qonce", seqsOnce...)
+		mode.Store(0)
+		if err != nil || len(gotOnce) != 17 || busy.Load() != 1 {
+			t.Fatalf("once busy recovery: len=%d busy=%d err=%v, want 17/1/nil", len(gotOnce), busy.Load(), err)
+		}
+		for _, m := range gotOnce {
+			if m.LockedUntilMs <= clock.Load() {
+				t.Fatalf("once msg seq=%d expired on return", m.SeqNumber)
+			}
+			if err := e.Complete(ctx, "qonce", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 3. Repeated 600ms busy rejections on chunk 1 MUST stop before half-lease (1500ms)
+		// and hand back the 16 live committed messages from chunk 0 with zero DLQ.
+		if err := e.CreateQueue(ctx, "qrec", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		seqsRec := seedDirect(t, f, "qrec", "deferred", 1, clock.Load(), smallBodies, "rc")
+		chunks.Store(0)
+		busy.Store(0)
+		mode.Store(2)
+		gotRec, err := e.ReceiveDeferred(ctx, "qrec", seqsRec...)
+		mode.Store(0)
+		if err != nil || len(gotRec) != 16 {
+			t.Fatalf("slow-retry budget: len=%d busy=%d err=%v, want 16 + nil", len(gotRec), busy.Load(), err)
+		}
+		if busy.Load() > 2 {
+			t.Fatalf("slow-retry issued %d busy attempts, expected <= 2 within half-lease budget", busy.Load())
+		}
+		nowAfter := clock.Load()
+		for _, m := range gotRec {
+			if m.LockedUntilMs <= nowAfter {
+				t.Fatalf("slow-retry returned expired seq=%d until=%d now=%d", m.SeqNumber, m.LockedUntilMs, nowAfter)
+			}
+			if err := e.Complete(ctx, "qrec", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		remRec, err := e.ReceiveDeferred(ctx, "qrec", seqsRec[16])
+		if err != nil || len(remRec) != 1 {
+			t.Fatalf("retry remaining 17th item: len=%d err=%v", len(remRec), err)
+		}
+		if err := e.Complete(ctx, "qrec", remRec[0].SeqNumber, remRec[0].LockToken); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Stats(ctx, "qrec")
+		if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("slow-retry final stats = %+v err=%v, want 0/0", st, err)
+		}
+	})
+
+	t.Run("receive_deferred_128_probe_window_boundary", func(t *testing.T) {
+		old := maxResponseBytes
+		defer func() { maxResponseBytes = old }()
+		// Scale down 32 MiB -> 384 KiB so 4 x 45 KiB + 124 x 100 B (~364 KiB)
+		// leaves ~29 KiB remaining, causing item #129 (45 KiB, past the 128-seq
+		// probe window) to cross the budget so ReceiveDeferred returns 129 + 4 deferred.
+		maxResponseBytes = 384 << 10
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "q128", QueueConfig{LockDurationMs: 60_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		bodies := make([][]byte, 133)
+		for i := range bodies {
+			if i < 4 || i >= 128 {
+				bodies[i] = bytes.Repeat([]byte{byte(i + 1)}, 45<<10)
+			} else {
+				bodies[i] = bytes.Repeat([]byte{byte(i + 1)}, 100)
+			}
+		}
+		seqs := seedDirect(t, f, "q128", "deferred", 1, e.now(), bodies, "w128")
+		got, err := e.ReceiveDeferred(ctx, "q128", seqs...)
+		if err != nil || len(got) != 129 {
+			t.Fatalf("128-probe-window boundary: len=%d err=%v, want 129", len(got), err)
+		}
+		st, err := e.Stats(ctx, "q128")
+		if err != nil || st.Locked != 129 || st.Deferred != 4 {
+			t.Fatalf("128-probe-window stats = %+v err=%v, want locked=129 deferred=4", st, err)
+		}
+	})
+
+	t.Run("receive_and_delete_attempt_blob_cap_and_remote_peek_halving", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "qdel", QueueConfig{LockDurationMs: 60_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		bodies := make([][]byte, 6)
+		for i := range bodies {
+			bodies[i] = bytes.Repeat([]byte{byte(i + 1)}, 1<<20)
+		}
+		seqs := seedDirect(t, f, "qdel", "active", 0, e.now(), bodies, "del")
+
+		// 1. Remote Peek with tight 4 MiB provider response cap adaptively halves and paginates all 6.
+		f.maxBatchResponseBytes.Store(4 << 20)
+		peeked, err := e.Peek(ctx, "qdel", PeekOptions{Max: 6})
+		if err != nil || len(peeked) != 6 {
+			t.Fatalf("remote Peek(Max=6, 4MiB cap): len=%d err=%v, want 6", len(peeked), err)
+		}
+		if f.responseTooLargeHits.Load() == 0 {
+			t.Fatal("expected remote Peek to exercise RESPONSE_TOO_LARGE adaptive halving")
+		}
+		for i, p := range peeked {
+			if p.SeqNumber != seqs[i] || len(p.Body) != 1<<20 {
+				t.Fatalf("peek[%d] mismatch seq=%d bodyLen=%d", i, p.SeqNumber, len(p.Body))
+			}
+		}
+		// Peek missing queue returns ErrQueueNotFound; empty queue returns 0/nil.
+		if _, err := e.Peek(ctx, "no-such-q", PeekOptions{Max: 4}); !errors.Is(err, ErrQueueNotFound) {
+			t.Fatalf("missing queue Peek err=%v, want ErrQueueNotFound", err)
+		}
+		if err := e.CreateQueue(ctx, "qempty", QueueConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if emptyP, err := e.Peek(ctx, "qempty", PeekOptions{Max: 4}); err != nil || len(emptyP) != 0 {
+			t.Fatalf("empty queue Peek len=%d err=%v, want 0/nil", len(emptyP), err)
+		}
+		f.maxBatchResponseBytes.Store(0)
+
+		// 2. Remote ReceiveAndDelete + AttemptID caps persisted receipt <= 4.5 MB (3 x 1 MiB)
+		// and replays identically on retry without hitting sqld's 5 MB string/blob limit.
+		got1, err := e.Receive(ctx, "qdel", ReceiveOptions{MaxMessages: 6, Mode: ReceiveAndDelete, AttemptID: "att-del-1"})
+		if err != nil || len(got1) != 3 {
+			t.Fatalf("ReceiveAndDelete+Attempt(6x1MiB): len=%d err=%v, want 3", len(got1), err)
+		}
+		st1, err := e.Stats(ctx, "qdel")
+		if err != nil || st1.Active != 3 || st1.Total != 3 {
+			t.Fatalf("after ReceiveAndDelete+Attempt: st=%+v err=%v, want active=3", st1, err)
+		}
+		rep1, err := e.Receive(ctx, "qdel", ReceiveOptions{MaxMessages: 6, Mode: ReceiveAndDelete, AttemptID: "att-del-1"})
+		if err != nil || len(rep1) != 3 {
+			t.Fatalf("ReceiveAndDelete replay: len=%d err=%v, want 3", len(rep1), err)
+		}
+		for i := range got1 {
+			if rep1[i].SeqNumber != got1[i].SeqNumber || !bytes.Equal(rep1[i].Body, got1[i].Body) {
+				t.Fatalf("ReceiveAndDelete replay[%d] mismatch", i)
+			}
+		}
+		// Remaining 3 drain cleanly with fresh attempt ID.
+		got2, err := e.Receive(ctx, "qdel", ReceiveOptions{MaxMessages: 6, Mode: ReceiveAndDelete, AttemptID: "att-del-2"})
+		if err != nil || len(got2) != 3 {
+			t.Fatalf("ReceiveAndDelete drain: len=%d err=%v, want 3", len(got2), err)
+		}
+		st2, err := e.Stats(ctx, "qdel")
+		if err != nil || st2.Total != 0 {
+			t.Fatalf("after drain: st=%+v err=%v, want 0", st2, err)
+		}
+	})
 }

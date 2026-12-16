@@ -381,6 +381,42 @@ func (d *db) remoteReturningWriteWithPermit(ctx context.Context, permit *preAcqu
 	})
 }
 
+// remoteRetryBudget optionally bounds remote write retry loops (e.g., when
+// subsequent chunks of a multi-chunk ReceiveDeferred already hold live leases
+// from an earlier committed chunk). It is checked ONLY before issuing a retry
+// attempt — never mid-flight — so an in-flight HTTP request is never canceled
+// into ErrOutcomeUnknown.
+type remoteRetryBudget struct {
+	now      func() int64
+	stopAtMs int64
+}
+
+type remoteRetryBudgetKey struct{}
+
+var errRetryBudgetExhausted = fmt.Errorf("%w: remote retry lease budget exhausted before attempt", ErrUnavailable)
+
+func remoteRetryBudgetErr(lastRetryErr error) error {
+	if lastRetryErr != nil {
+		if wrapped := wrapExhaustedBusy(lastRetryErr); errors.Is(wrapped, ErrUnavailable) {
+			return wrapped
+		}
+		return fmt.Errorf("%w: %v", errRetryBudgetExhausted, lastRetryErr)
+	}
+	return errRetryBudgetExhausted
+}
+
+func withRemoteRetryBudget(ctx context.Context, now func() int64, stopAtMs int64) context.Context {
+	return context.WithValue(ctx, remoteRetryBudgetKey{}, &remoteRetryBudget{
+		now:      now,
+		stopAtMs: stopAtMs,
+	})
+}
+
+func remoteRetryBudgetFromContext(ctx context.Context) *remoteRetryBudget {
+	b, _ := ctx.Value(remoteRetryBudgetKey{}).(*remoteRetryBudget)
+	return b
+}
+
 // remotePipelineWriteWithPermit executes one independent Hrana statement or
 // transactional batch in a single HTTP round trip using ExecuteIndependentPipeline.
 // buildStmt runs after acquiring the writer permit and SQL lease on every attempt
@@ -399,6 +435,7 @@ func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcqui
 	var out libsqlcompat.PipelineStepResult
 	handled := true
 	firstAttempt := true
+	budget := remoteRetryBudgetFromContext(ctx)
 	err := d.retryRemoteReturning(ctx, func() (bool, bool, error) {
 		var release func()
 		if permit != nil && firstAttempt {
@@ -414,6 +451,10 @@ func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcqui
 		}
 		defer release()
 
+		if budget != nil && budget.now() >= budget.stopAtMs {
+			return false, false, errRetryBudgetExhausted
+		}
+
 		conn, err := d.sql.Conn(ctx)
 		if err != nil {
 			return false, false, err
@@ -427,6 +468,9 @@ func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcqui
 		}
 		if ctxErr := checkCtx(ctx); ctxErr != nil {
 			return false, false, ctxErr
+		}
+		if budget != nil && budget.now() >= budget.stopAtMs {
+			return false, false, errRetryBudgetExhausted
 		}
 
 		var stepResults []libsqlcompat.PipelineStepResult
@@ -537,24 +581,49 @@ func (d *db) remotePipelineRead(ctx context.Context, buildStmt func() libsqlcomp
 // ends its real SQL lease and permit before backing off and joining the FIFO
 // again. Coalescing does not authorize any additional write replay.
 func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, queried bool, err error)) error {
-	var err error
+	budget := remoteRetryBudgetFromContext(ctx)
+	var (
+		err           error
+		lastRetryErr  error
+		lastAttemptMs int64
+	)
 	for i := 0; i < d.attempts(); i++ {
+		if i > 0 && budget != nil && budget.now()+lastAttemptMs >= budget.stopAtMs {
+			return remoteRetryBudgetErr(lastRetryErr)
+		}
 		if err = d.beforeRemoteAttempt(ctx, i); err != nil {
 			return err
 		}
+		if i > 0 && budget != nil && budget.now()+lastAttemptMs >= budget.stopAtMs {
+			return remoteRetryBudgetErr(lastRetryErr)
+		}
+		var startMs int64
+		if budget != nil {
+			startMs = budget.now()
+		}
 		var issued, queried bool
 		issued, queried, err = attempt()
+		if budget != nil {
+			if dur := budget.now() - startMs; dur > 0 {
+				lastAttemptMs = dur
+			}
+		}
 		if !issued {
+			if errors.Is(err, errRetryBudgetExhausted) {
+				return remoteRetryBudgetErr(lastRetryErr)
+			}
 			if ctxErr := checkCtx(ctx); ctxErr != nil {
 				return ctxErr
 			}
 			if d.retryable(err) {
+				lastRetryErr = err
 				continue
 			}
 			return err
 		}
 		if !queried {
 			if d.retryableWrite(err) {
+				lastRetryErr = err
 				if i+1 < d.attempts() {
 					continue
 				}

@@ -29,6 +29,12 @@ const recvAttemptTTLFloorMs = 5 * 60 * 1000 // 5 min
 // schema migration.
 const receiveAttemptFormatVersion = 1
 
+// remoteDeleteAttemptMaxBlobBytes bounds the serialized receive_attempts.response
+// JSON persisted for remote ReceiveAndDelete + AttemptID batches below default
+// sqld's 5,000,000-byte SQLITE_MAX_LENGTH string/blob limit (and below its
+// 10 MiB Hrana response limit on replay).
+const remoteDeleteAttemptMaxBlobBytes int64 = 4_500_000
+
 type storedReceiveAttempt struct {
 	Version  int                  `json:"version"`
 	Mode     ReceiveMode          `json:"mode"`
@@ -92,7 +98,7 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 					// remote fallback races past an expiring attempt record.
 					limit = 1
 				}
-				msgs, err = e.claimUpToLiveTxFrom(ctx, tx, current, limit, mode, first)
+				msgs, err = e.claimUpToLiveTxFrom(ctx, tx, current, limit, mode, true, first)
 			} else {
 				// The fenced UPDATE returning zero can mean replay, stale cached
 				// configuration, an empty queue, or a deleted/expired queue. Classify
@@ -136,7 +142,7 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 				if deferRemoteReclaim {
 					limit = 1
 				}
-				msgs, err = e.claimUpToLiveTx(ctx, tx, current, limit, mode)
+				msgs, err = e.claimUpToLiveTx(ctx, tx, current, limit, mode, true)
 			}
 			if err != nil {
 				return err
@@ -404,7 +410,7 @@ func (e *Engine) claimUpToTx(ctx context.Context, tx *txn, q queueRow, max int, 
 		return nil, err
 	}
 	if first != nil {
-		return e.claimUpToLiveTxFrom(ctx, tx, q, max, mode, first)
+		return e.claimUpToLiveTxFrom(ctx, tx, q, max, mode, false, first)
 	}
 	// Zero rows needs a read to distinguish a genuinely empty queue from a
 	// stale/deleting/expired one. The UPDATE above already made this a write
@@ -416,22 +422,40 @@ func (e *Engine) claimUpToTx(ctx context.Context, tx *txn, q queueRow, max int, 
 	if claimConfigEqual(q, current) {
 		return nil, nil
 	}
-	return e.claimUpToLiveTx(ctx, tx, current, max, mode)
+	return e.claimUpToLiveTx(ctx, tx, current, max, mode, false)
 }
 
 // claimUpToLiveTx claims a batch after its caller has already established a
 // write transaction and loaded current queue configuration.
-func (e *Engine) claimUpToLiveTx(ctx context.Context, tx *txn, q queueRow, max int, mode ReceiveMode) ([]*Message, error) {
-	return e.claimUpToLiveTxFrom(ctx, tx, q, max, mode, nil)
+func (e *Engine) claimUpToLiveTx(ctx context.Context, tx *txn, q queueRow, max int, mode ReceiveMode, hasAttemptID bool) ([]*Message, error) {
+	return e.claimUpToLiveTxFrom(ctx, tx, q, max, mode, hasAttemptID, nil)
+}
+
+func (e *Engine) claimBatchResponseBudget(mode ReceiveMode, hasAttemptID bool) int64 {
+	budget := maxResponseBytes
+	if e.db.isRemoteHTTP() && mode == ReceiveAndDelete && hasAttemptID {
+		// Reserve room for one worst-case next message so stop-after-crossing
+		// never builds a receive_attempts.response JSON string exceeding
+		// remoteDeleteAttemptMaxBlobBytes (default sqld SQLITE_MAX_LENGTH = 5 MB).
+		softCap := remoteDeleteAttemptMaxBlobBytes - e.worstCaseResponseMsgBytes()
+		if softCap < 1 {
+			softCap = 1
+		}
+		if softCap < budget {
+			budget = softCap
+		}
+	}
+	return budget
 }
 
 // claimUpToLiveTxFrom continues a batch after an optional first claim. Only the
 // first statement in the transaction needs the queue fence and write intent;
 // the same transaction prevents lifecycle/configuration changes while the
 // remaining messages use the smaller hot-path statement.
-func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, max int, mode ReceiveMode, first *Message) ([]*Message, error) {
+func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, max int, mode ReceiveMode, hasAttemptID bool, first *Message) ([]*Message, error) {
 	var out []*Message
 	var bytes int64
+	budget := e.claimBatchResponseBudget(mode, hasAttemptID)
 	for i := 0; i < max; i++ {
 		m := first
 		first = nil
@@ -463,7 +487,7 @@ func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, m
 			return out, err
 		}
 		bytes += size
-		if bytes >= maxResponseBytes {
+		if bytes >= budget {
 			break
 		}
 	}

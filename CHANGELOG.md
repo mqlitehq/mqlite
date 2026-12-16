@@ -42,6 +42,21 @@ upgrade notes before replacing a broker.
   renewals use 1-round-trip fast paths and coalesce concurrent callers into one
   Hrana pipeline. Empty `Receive` polls start with a read-only probe and take no
   write slot. Local SQLite semantics are unchanged apart from the wake fix below.
+- Fix: remote multi-chunk `ReceiveDeferred` now bounds internal `SQLITE_BUSY`
+  retries on subsequent chunks against the earliest committed chunk's half-lease
+  margin (stopping before retry backoff/latency can expire earlier committed
+  leases into dead-letter, without cancelling in-flight requests) and truncates
+  chunk sizing at the 128-sequence probe window boundary so large payloads
+  beyond index 128 are probed before claiming and never exceed `maxResponseBytes`.
+- Fix: remote `ReceiveAndDelete` (`AtMostOnce`) batches carrying an `AttemptID`
+  now bound the persisted `receive_attempts.response` receipt below default
+  `sqld`'s 5 MB `SQLITE_MAX_LENGTH` string/blob limit so large-payload replays
+  (such as `4–16 × 1 MiB`) succeed and replay identically instead of failing
+  with `string or blob too big`.
+- Fix: remote `Peek` now uses read-only Hrana pipeline queries with adaptive
+  page-size halving on `RESPONSE_TOO_LARGE` and `FromSeq` pagination up to
+  `maxResponseBytes`, preventing `Peek(Max=16)` on large payloads from failing
+  against `sqld`'s 10 MiB response limit.
 - Fix: remote Peek-Lock `Receive` and `ReceiveDeferred` now size Hrana write
   batches proactively against both the 32 MiB complete-message response budget
   and an 8 MiB raw Hrana response target (avoiding `sqld`'s default 10 MiB
