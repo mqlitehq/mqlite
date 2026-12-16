@@ -2144,8 +2144,9 @@ func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
 	}
 
 	// Probe which clock call fires inside writeReceiveResponse (right after e.Receive returns).
-	// Advancing past the 3000ms lock before HTTP write must return 503 unavailable, never 200.
-	got503 := false
+	// Advancing past the 3000ms lock before HTTP write on a local store must return
+	// 500 internal (NEVER 503 unavailable — the claim committed — and NEVER 200).
+	got500 := false
 	for offset := int64(1); offset <= 12; offset++ {
 		if _, err := eng.SendOne(ctx, "q", engine.OutMessage{MessageID: fmt.Sprintf("probe-%d", offset), Body: []byte("p")}); err != nil {
 			t.Fatal(err)
@@ -2156,12 +2157,15 @@ func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
 			strings.NewReader(fmt.Sprintf(`{"queue":"q","max_messages":1,"receive_attempt_id":"a-%d"}`, offset))))
 		jumpOnCall.Store(0)
 		if rec.Code == http.StatusServiceUnavailable {
+			t.Fatalf("committed expired lease on local store must NOT return 503 unavailable/outcome_unknown: body=%s", rec.Body.String())
+		}
+		if rec.Code == http.StatusInternalServerError {
 			var eb wire.ErrorBody
 			_ = json.Unmarshal(rec.Body.Bytes(), &eb)
-			if eb.Code != "unavailable" || rec.Header().Get("Retry-After") == "" {
-				t.Fatalf("503 response missing unavailable/Retry-After: code=%q retry=%q", eb.Code, rec.Header().Get("Retry-After"))
+			if eb.Code != "internal" {
+				t.Fatalf("500 response unexpected code=%q body=%s", eb.Code, rec.Body.String())
 			}
-			got503 = true
+			got500 = true
 			break
 		}
 		if rec.Code != http.StatusOK {
@@ -2181,7 +2185,106 @@ func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
 			}
 		}
 	}
-	if !got503 {
-		t.Fatal("expected at least one injected pre-write expiry jump to return 503 unavailable")
+	if !got500 {
+		t.Fatal("expected at least one injected pre-write expiry jump to return 500 internal")
 	}
+
+	// Partial-expiry ReceiveDeferred on HTTP must preserve still-live members and omit expired ones.
+	t.Run("partial_expiry_returns_only_live_members", func(t *testing.T) {
+		var pClock atomic.Int64
+		pClock.Store(8_000_000)
+		var advanceEach atomic.Bool
+		peng, err := engine.Open(ctx, engine.Options{
+			DB:                ":memory:",
+			DisableBackground: true,
+			Now: func() int64 {
+				if advanceEach.Load() {
+					return pClock.Add(800)
+				}
+				return pClock.Load()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peng.Close()
+		if err := peng.CreateQueue(ctx, "pq", engine.QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		in := make([]engine.OutMessage, 6)
+		for i := range in {
+			in[i] = engine.OutMessage{MessageID: fmt.Sprintf("pm-%d", i), Body: []byte("b")}
+		}
+		seqs, err := peng.Send(ctx, "pq", in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := peng.Receive(ctx, "pq", engine.ReceiveOptions{MaxMessages: 6, Mode: engine.PeekLock})
+		if err != nil || len(first) != 6 {
+			t.Fatalf("first: len=%d err=%v", len(first), err)
+		}
+		for _, m := range first {
+			if err := peng.Defer(ctx, "pq", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ph := server.New(peng, nil).Handler()
+		body, _ := json.Marshal(wire.ReceiveDeferredRequest{Queue: "pq", SeqNumbers: seqs})
+		advanceEach.Store(true)
+		rec := httptest.NewRecorder()
+		ph.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, wire.PathReceiveDeferred, bytes.NewReader(body)))
+		advanceEach.Store(false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("partial expiry should return 200 with live subset, got status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		ts, err := strconv.ParseInt(rec.Header().Get(wire.ServerTimeHeader), 10, 64)
+		if err != nil {
+			t.Fatalf("parse server time: %v", err)
+		}
+		var rr wire.ReceiveResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &rr); err != nil {
+			t.Fatal(err)
+		}
+		if len(rr.Messages) == 0 || len(rr.Messages) >= 6 {
+			t.Fatalf("want strict live subset (1..5), got %d", len(rr.Messages))
+		}
+		seen := map[int64]bool{}
+		for _, m := range rr.Messages {
+			if m.LockedUntilMs <= ts {
+				t.Fatalf("HTTP 200 included expired member seq=%d until=%d ts=%d", m.SeqNumber, m.LockedUntilMs, ts)
+			}
+			if err := peng.Complete(ctx, "pq", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatalf("complete live seq=%d: %v", m.SeqNumber, err)
+			}
+			seen[m.SeqNumber] = true
+		}
+		var rem []int64
+		for _, s := range seqs {
+			if !seen[s] {
+				rem = append(rem, s)
+			}
+		}
+		retryBody, _ := json.Marshal(wire.ReceiveDeferredRequest{Queue: "pq", SeqNumbers: rem})
+		rec2 := httptest.NewRecorder()
+		ph.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, wire.PathReceiveDeferred, bytes.NewReader(retryBody)))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("retry reverted deferred status=%d body=%s", rec2.Code, rec2.Body.String())
+		}
+		var rr2 wire.ReceiveResponse
+		if err := json.Unmarshal(rec2.Body.Bytes(), &rr2); err != nil || len(rr2.Messages) != len(rem) {
+			t.Fatalf("retry want %d msgs, got %+v err=%v", len(rem), rr2, err)
+		}
+		for _, m := range rr2.Messages {
+			if m.DeliveryCount != 2 {
+				t.Fatalf("retry seq=%d dc=%d want 2", m.SeqNumber, m.DeliveryCount)
+			}
+			if err := peng.Complete(ctx, "pq", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatalf("complete retry seq=%d: %v", m.SeqNumber, err)
+			}
+		}
+		st, err := peng.Stats(ctx, "pq")
+		if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("want 0 total / 0 DLQ, got %+v err=%v", st, err)
+		}
+	})
 }

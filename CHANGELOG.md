@@ -42,15 +42,17 @@ upgrade notes before replacing a broker.
   renewals use 1-round-trip fast paths and coalesce concurrent callers into one
   Hrana pipeline. Empty `Receive` polls start with a read-only probe and take no
   write slot. Local SQLite semantics are unchanged apart from the wake fix below.
-- Fix: Peek-Lock `Receive` (and `ReceiveDeferred`) re-verify lease deadlines
+- Fix: Peek-Lock `Receive` and `ReceiveDeferred` re-verify lease deadlines
   against the broker clock before returning: an `AttemptID` replay whose leases
-  cross expiry during a remote storage RTT now atomically reclaims fresh leases
-  under the same `AttemptID` instead of returning already-expired locks,
-  concurrent same-`AttemptID` retries coalesce onto one writer plus parallel
-  read-pool replays instead of serializing on the remote write lock, and any
-  Peek-Lock lease that expires before HTTP response write returns retryable
-  `503 unavailable` (`ErrUnavailable`) rather than an HTTP `200` with
-  `locked_until_ms <= X-Mqlite-Server-Time-Ms`.
+  cross expiry during a remote storage RTT atomically reclaims fresh leases under
+  the same `AttemptID`, concurrent same-`AttemptID` retries coalesce onto one
+  writer plus parallel read-pool replays, remote `ReceiveDeferred` batches up to
+  16 unique sequence numbers in one Hrana transaction, partial-expiry batches
+  preserve still-live committed members, and freshly committed leases that expire
+  before return undergo best-effort atomic CAS revert (`WHERE state='locked' AND
+  lock_token=?`) and surface `503 outcome_unknown` (`ErrOutcomeUnknown`) on remote
+  stores or `500 internal` on local stores — never `503 unavailable` after a
+  committed write and never HTTP `200` with `locked_until_ms <= X-Mqlite-Server-Time-Ms`.
 - Fix: completing, rejecting, canceling or batch-completing a message on a
   `GroupFIFO`/`StrictFIFO` queue (or a grouped message on any queue) now wakes
   parked long-poll `Receive` calls on both backends. Previously the next message

@@ -771,13 +771,22 @@ func (e *Engine) claimUpTo(ctx context.Context, q queueRow, max int, mode Receiv
 	if err != nil {
 		return nil, err
 	}
+	if mode == PeekLock && len(out) > 0 {
+		return e.finalizeCommittedFreshPeekLock(q.name, "", "", StateActive, out, false, 0)
+	}
 	return out, nil
 }
 
 // ReceiveDeferred locks previously-deferred messages by seq_number (§8.7).
 func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int64) ([]*Message, error) {
-	if _, err := e.loadQueue(ctx, queue); err != nil {
+	q, err := e.loadQueue(ctx, queue)
+	if err != nil {
 		return nil, err
+	}
+	if e.db.isRemoteHTTP() && len(seqs) > 0 {
+		if msgs, handled, rerr := e.tryFastReceiveDeferredRemote(ctx, q, seqs); handled {
+			return msgs, rerr
+		}
 	}
 	var out []*Message
 	var bytes int64
@@ -820,7 +829,11 @@ func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int6
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
-			return out, err
+			if len(out) > 0 {
+				live, _ := e.finalizeCommittedFreshPeekLock(queue, "", "", StateDeferred, out, false, 0)
+				return live, err
+			}
+			return nil, err
 		}
 		m.LockToken = token
 		m.GroupID = groupID.String
@@ -833,14 +846,18 @@ func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int6
 		out = append(out, &m)
 		size, err := responseMessageBytes(&m)
 		if err != nil {
-			return out, err
+			live, _ := e.finalizeCommittedFreshPeekLock(queue, "", "", StateDeferred, out, false, 0)
+			return live, err
 		}
 		bytes += size
 		if bytes >= maxResponseBytes {
 			break
 		}
 	}
-	return out, nil
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return e.finalizeCommittedFreshPeekLock(queue, "", "", StateDeferred, out, false, 0)
 }
 
 // queueLockUntil caps every subscription lease at its absolute lifetime. A

@@ -119,11 +119,19 @@ probes) stay off the write queue on the remaining pool connections. Over
     any saved lease expires (including across the storage round trip itself),
     settles, or loses ownership, it atomically clears the stale attempt row
     (leaving any other still-live leases untouched) and claims a fresh bounded
-    batch (up to 16) under the same `receive_attempt_id`. Before writing an HTTP
-    `200` Peek-Lock response, the broker also verifies every returned
-    `locked_until_ms` is strictly greater than `X-Mqlite-Server-Time-Ms` (and
-    returns retryable `503 unavailable` rather than delivering an already-expired
-    lock). Only a lowered response-size budget
+    batch (up to 16) under the same `receive_attempt_id`. Remote `ReceiveDeferred`
+    (`Pick`) likewise locks up to 16 unique positive sequence numbers in one
+    transactional Hrana pipeline round trip instead of per-message sequential
+    transactions. Before returning any Peek-Lock response (engine or HTTP `200`),
+    the broker verifies every returned `locked_until_ms` is strictly greater than
+    the current broker clock / `X-Mqlite-Server-Time-Ms`: if only a subset of a
+    committed batch expired, it preserves and returns the still-live members and
+    runs a best-effort atomic CAS revert (`WHERE state='locked' AND lock_token=?`)
+    on freshly minted unreturned expired tokens; if all freshly committed leases
+    expired before return, it runs that same CAS revert and returns
+    `ErrOutcomeUnknown` (`503 outcome_unknown`) on remote stores or `500 internal`
+    on local stores — never `ErrUnavailable` (`503 unavailable`), which remains
+    strictly reserved for provably uncommitted writes. Only a lowered response-size budget
     too small for two worst-case messages, a `ReceiveAndDelete` call, or a
     legacy/fallback replay uses the interactive transactional path (and any
     fallback that clears a stale Peek-Lock attempt re-enters the bounded 1-RTT

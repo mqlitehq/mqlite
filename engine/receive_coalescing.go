@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mqlitehq/mqlite/internal/libsqlcompat"
@@ -320,20 +321,15 @@ func (e *Engine) applyFastReceiveResult(plan *receiveFastPlan, tokens []string, 
 		}
 	}
 
-	e.recordMessage(plan.queue.name, "delivered", int64(len(msgs)), epoch)
-	var redelivered int64
-	for _, m := range msgs {
-		if m.DeliveryCount > 1 {
-			redelivered++
-		}
+	attemptBlob := ""
+	if plan.attemptID != "" {
+		attemptBlob, _ = encodeCompactPeekLockAttempt(msgs)
 	}
-	if redelivered > 0 {
-		e.recordMessage(plan.queue.name, "redelivered", redelivered, epoch)
+	live, ferr := e.finalizeCommittedFreshPeekLock(plan.queue.name, plan.attemptID, attemptBlob, StateActive, msgs, true, epoch)
+	if ferr != nil {
+		return nil, true, ferr
 	}
-	if hasExpiredPeekLockLease(msgs, e.now()) {
-		return nil, true, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
-	}
-	return msgs, true, nil
+	return live, true, nil
 }
 
 func (e *Engine) coalesceFastReceive(ctx context.Context, plan *receiveFastPlan) ([]*Message, receiveCoalesceOutcome, *preAcquiredRemoteWrite, error) {
@@ -1166,21 +1162,483 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 	if len(claimed) == 0 {
 		return nil, attemptRemoteNotHandled, "", nil
 	}
-	e.recordMessage(q.name, "delivered", int64(len(claimed)), epoch)
-	var redelivered int64
-	for _, m := range claimed {
-		if m.DeliveryCount > 1 {
-			redelivered++
+	claimedBlob, _ := encodeCompactPeekLockAttempt(claimed)
+	live, ferr := e.finalizeCommittedFreshPeekLock(q.name, attemptID, claimedBlob, StateActive, claimed, true, epoch)
+	if ferr != nil {
+		return nil, attemptRemoteDone, "", ferr
+	}
+	replayBlob, _ := encodeCompactPeekLockAttempt(live)
+	return live, attemptRemoteDone, replayBlob, nil
+}
+
+func splitLiveAndExpiredPeekLock(msgs []*Message, now int64) (live, expired []*Message) {
+	if !hasExpiredPeekLockLease(msgs, now) {
+		return msgs, nil
+	}
+	for _, m := range msgs {
+		if m != nil && m.LockedUntilMs > now {
+			live = append(live, m)
+		} else if m != nil {
+			expired = append(expired, m)
 		}
 	}
-	if redelivered > 0 {
-		e.recordMessage(q.name, "redelivered", redelivered, epoch)
+	return live, expired
+}
+
+// committedLeaseExpiredErr classifies a committed Peek-Lock claim whose leases
+// all expired before leaving the engine. Unlike ErrUnavailable (which promises
+// no write committed), a claim mutation has already committed on storage; on a
+// remote store this maps to ErrOutcomeUnknown (503 outcome_unknown) and on a
+// local store to an internal error (500 internal) so local stores uphold the
+// remote-only ErrOutcomeUnknown contract while never falsely claiming no-commit.
+func (e *Engine) committedLeaseExpiredErr() error {
+	if e.db.remote {
+		return fmt.Errorf("%w: committed delivery lease expired before response return", ErrOutcomeUnknown)
 	}
-	if hasExpiredPeekLockLease(claimed, e.now()) {
-		return nil, attemptRemoteDone, "", fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
+	return errors.New("mqlite: committed delivery lease expired before response return")
+}
+
+func (e *Engine) detachedCleanupContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-e.closed:
+			cancel()
+		case <-stop:
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		cancel()
 	}
-	replayBlob, _ := encodeCompactPeekLockAttempt(claimed)
-	return claimed, attemptRemoteDone, replayBlob, nil
+}
+
+// RevertUnreturnedExpiredClaims attempts an atomic CAS revert for freshly minted
+// Peek-Lock claims that expired before leaving the HTTP server response writer.
+// Only callers that know the tokens were freshly created by the current request
+// (never replayed from a prior AttemptID response) may invoke this helper.
+func (e *Engine) RevertUnreturnedExpiredClaims(queue string, originState State, expired []*Message) int {
+	return e.revertUnreturnedExpiredClaims(queue, "", "", originState, expired, false, nil)
+}
+
+// revertUnreturnedExpiredClaims performs a best-effort atomic CAS revert for
+// freshly minted lock tokens that NEVER left the engine before expiring.
+// Matching WHERE state='locked' AND lock_token=? proves neither a sweeper nor
+// another consumer has acted on the row, so restoring originState and
+// decrementing delivery_count leaves zero wasted delivery count or premature DLQ.
+// Callers still never return ErrUnavailable because a DB commit did occur and
+// a concurrent sweep may already have transitioned the row before this CAS ran.
+func (e *Engine) revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob string, originState State, expired []*Message, deleteAttempt bool, liveRemaining []*Message) int {
+	if len(expired) == 0 || (originState != StateActive && originState != StateDeferred) {
+		return 0
+	}
+	rctx, cancel := e.detachedCleanupContext(2 * time.Second)
+	defer cancel()
+	rctx = e.renewWriteContext(rctx)
+
+	var (
+		newAttemptBlob string
+		updateAttempt  bool
+	)
+	if !deleteAttempt && attemptID != "" && attemptBlob != "" && len(liveRemaining) > 0 {
+		newAttemptBlob, updateAttempt = encodeCompactPeekLockAttempt(liveRemaining)
+	}
+
+	reverted := 0
+	if e.db.isRemoteHTTP() && utf8.ValidString(queue) && utf8.ValidString(attemptID) && utf8.ValidString(attemptBlob) {
+		extra := 2 // BEGIN + COMMIT
+		if attemptID != "" && attemptBlob != "" && (deleteAttempt || updateAttempt) {
+			extra++
+		}
+		steps := make([]libsqlcompat.PipelineStmt, 0, len(expired)+extra)
+		steps = append(steps, libsqlcompat.PipelineStmt{SQL: "BEGIN", WantRows: false})
+		for _, m := range expired {
+			if m == nil || m.SeqNumber <= 0 || m.LockToken == "" {
+				continue
+			}
+			steps = append(steps, libsqlcompat.PipelineStmt{
+				SQL: `UPDATE messages
+				         SET state=?, locked_until=0, lock_token=NULL, delivery_count=delivery_count-1
+				       WHERE id=? AND queue=? AND state='locked' AND lock_token=? AND delivery_count>0
+				       RETURNING id`,
+				Args:     []any{string(originState), m.SeqNumber, queue, m.LockToken},
+				WantRows: true,
+			})
+		}
+		if attemptID != "" && attemptBlob != "" {
+			if deleteAttempt {
+				steps = append(steps, libsqlcompat.PipelineStmt{
+					SQL:      `DELETE FROM receive_attempts WHERE queue=? AND attempt_id=? AND response=?`,
+					Args:     []any{queue, attemptID, attemptBlob},
+					WantRows: false,
+				})
+			} else if updateAttempt {
+				steps = append(steps, libsqlcompat.PipelineStmt{
+					SQL:      `UPDATE receive_attempts SET response=? WHERE queue=? AND attempt_id=? AND response=?`,
+					Args:     []any{newAttemptBlob, queue, attemptID, attemptBlob},
+					WantRows: false,
+				})
+			}
+		}
+		steps = append(steps, libsqlcompat.PipelineStmt{SQL: "COMMIT", WantRows: false})
+		sr, handled, err := e.db.pipelineWriteWithPermit(rctx, nil, func() (libsqlcompat.PipelineStmt, bool) {
+			return libsqlcompat.PipelineStmt{Batch: steps}, true
+		})
+		if handled && err == nil && len(sr.BatchRows) == len(steps) {
+			for i := 1; i < len(steps)-1; i++ {
+				if steps[i].WantRows && len(sr.BatchRows[i]) == 1 {
+					reverted++
+				}
+			}
+			if originState == StateActive && reverted > 0 {
+				e.note.notify(queue)
+			}
+			return reverted
+		}
+		if handled {
+			return 0
+		}
+	}
+
+	_ = e.inTx(rctx, func(ctx context.Context, tx *txn) error {
+		reverted = 0
+		for _, m := range expired {
+			if m == nil || m.SeqNumber <= 0 || m.LockToken == "" {
+				continue
+			}
+			res, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				   SET state=?, locked_until=0, lock_token=NULL, delivery_count=delivery_count-1
+				 WHERE id=? AND queue=? AND state='locked' AND lock_token=? AND delivery_count>0`,
+				string(originState), m.SeqNumber, queue, m.LockToken)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				reverted++
+			}
+		}
+		if attemptID != "" && attemptBlob != "" {
+			if deleteAttempt {
+				if _, err := tx.ExecContext(ctx,
+					`DELETE FROM receive_attempts WHERE queue=? AND attempt_id=? AND response=?`,
+					queue, attemptID, attemptBlob); err != nil {
+					return err
+				}
+			} else if updateAttempt {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE receive_attempts SET response=? WHERE queue=? AND attempt_id=? AND response=?`,
+					newAttemptBlob, queue, attemptID, attemptBlob); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if originState == StateActive && reverted > 0 {
+		e.note.notify(queue)
+	}
+	return reverted
+}
+
+// finalizeCommittedFreshPeekLock ensures a freshly committed Peek-Lock claim
+// never returns already-expired leases, never discards still-live committed
+// members when only a subset expired, never returns ErrUnavailable after a
+// commit, and attempts atomic CAS revert on unreturned expired tokens.
+func (e *Engine) finalizeCommittedFreshPeekLock(queue, attemptID, attemptBlob string, originState State, msgs []*Message, recordStats bool, epoch uint64) ([]*Message, error) {
+	live, expired := splitLiveAndExpiredPeekLock(msgs, e.now())
+	if len(expired) == 0 {
+		if recordStats && len(live) > 0 {
+			e.recordMessage(queue, "delivered", int64(len(live)), epoch)
+			var redelivered int64
+			for _, m := range live {
+				if m.DeliveryCount > 1 {
+					redelivered++
+				}
+			}
+			if redelivered > 0 {
+				e.recordMessage(queue, "redelivered", redelivered, epoch)
+			}
+		}
+		return live, nil
+	}
+	if attemptID != "" && attemptBlob == "" {
+		attemptBlob, _ = encodeCompactPeekLockAttempt(msgs)
+	}
+	reverted := e.revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob, originState, expired, len(live) == 0, live)
+	if recordStats {
+		effectiveDelivered := int64(len(msgs) - reverted)
+		if effectiveDelivered > 0 {
+			e.recordMessage(queue, "delivered", effectiveDelivered, epoch)
+			if len(live) > 0 {
+				var redelivered int64
+				for _, m := range live {
+					if m.DeliveryCount > 1 {
+						redelivered++
+					}
+				}
+				if redelivered > 0 {
+					e.recordMessage(queue, "redelivered", redelivered, epoch)
+				}
+			}
+		}
+	}
+	if len(live) > 0 {
+		return live, nil
+	}
+	return nil, e.committedLeaseExpiredErr()
+}
+
+// tryFastReceiveDeferredRemote locks deferred messages by seq in bounded 1-RTT
+// Hrana pipeline transactions (up to 16 unique positive seqs per RTT) instead of
+// running 5 sequential HTTP DB calls per sequence number.
+func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, seqs []int64) ([]*Message, bool, error) {
+	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) {
+		return nil, false, nil
+	}
+	seen := make(map[int64]struct{}, len(seqs))
+	unique := make([]int64, 0, len(seqs))
+	for _, seq := range seqs {
+		if seq <= 0 {
+			continue
+		}
+		if _, dup := seen[seq]; dup {
+			continue
+		}
+		seen[seq] = struct{}{}
+		unique = append(unique, seq)
+	}
+	if len(unique) == 0 {
+		if err := queueLiveAt(q, e.now()); err != nil {
+			e.invalidateLifecycle(q.name)
+			return nil, true, err
+		}
+		return nil, true, nil
+	}
+
+	epoch := e.observationEpoch()
+	var (
+		out   []*Message
+		bytes int64
+	)
+	for pos := 0; pos < len(unique); {
+		if len(out) > 0 {
+			// Stop before starting a subsequent chunk if response budget is met
+			// or earlier committed leases have less than half their lease left;
+			// ReceiveDeferred callers retry unreturned sequence numbers.
+			if bytes >= maxResponseBytes {
+				break
+			}
+			minUntil := out[0].LockedUntilMs
+			for _, m := range out[1:] {
+				if m.LockedUntilMs < minUntil {
+					minUntil = m.LockedUntilMs
+				}
+			}
+			if minUntil-e.now() <= q.lockDurationMs/2 {
+				break
+			}
+		}
+		end := pos + maxFastBatchClaim
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[pos:end]
+		restarted := false
+		for retry := 0; retry < 2; retry++ {
+			var (
+				tokens  []string
+				usedNow int64
+			)
+			sr, handled, err := e.db.pipelineWriteWithPermit(ctx, nil, func() (libsqlcompat.PipelineStmt, bool) {
+				usedNow = e.now()
+				if err := queueLiveAt(q, usedNow); err != nil {
+					e.invalidateLifecycle(q.name)
+					return libsqlcompat.PipelineStmt{}, false
+				}
+				lockUntil := queueLockUntil(q, usedNow)
+				tokens = make([]string, len(chunk))
+				steps := make([]libsqlcompat.PipelineStmt, 0, len(chunk)+3)
+				steps = append(steps, libsqlcompat.PipelineStmt{SQL: "BEGIN", WantRows: false})
+				steps = append(steps, libsqlcompat.PipelineStmt{
+					SQL:      `SELECT ` + queueSelectColumns + ` FROM queues WHERE name=?`,
+					Args:     []any{q.name},
+					WantRows: true,
+				})
+				updateSQL := `UPDATE messages
+				   SET state='locked', locked_until=?, lock_token=?, delivery_count=delivery_count+1
+				 WHERE id=? AND queue=? AND state='deferred'
+				   AND (expires_at=0 OR expires_at>?)
+				   AND EXISTS (
+				     SELECT 1 FROM queues
+				      WHERE name=? AND lifecycle_state='active'
+				        AND lock_duration_ms=? AND expires_at=?
+				        AND (expires_at=0 OR expires_at>?)
+				   )
+				 RETURNING ` + messageClaimResultColumns(true)
+				for i, seq := range chunk {
+					tok := randToken()
+					tokens[i] = tok
+					steps = append(steps, libsqlcompat.PipelineStmt{
+						SQL: updateSQL,
+						Args: []any{
+							lockUntil, tok, seq, q.name, usedNow,
+							q.name, q.lockDurationMs, q.expiresAtMs, usedNow,
+						},
+						WantRows: true,
+					})
+				}
+				steps = append(steps, libsqlcompat.PipelineStmt{SQL: "COMMIT", WantRows: false})
+				return libsqlcompat.PipelineStmt{Batch: steps}, true
+			})
+			if !handled {
+				if len(out) == 0 {
+					return nil, false, nil
+				}
+				break
+			}
+			if err != nil {
+				// Pre-COMMIT definite SQL failure (e.g. trigger error) on chunk 0:
+				// fall back cleanly to the per-item inTx loop so committed-prefix
+				// semantics remain identical across local and remote backends.
+				if len(out) == 0 && !errors.Is(err, ErrOutcomeUnknown) && !errors.Is(err, ErrUnavailable) &&
+					!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					return nil, false, nil
+				}
+				if len(out) > 0 {
+					live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+					return live, true, err
+				}
+				return nil, true, err
+			}
+			wantSteps := len(chunk) + 3
+			if len(sr.BatchRows) != wantSteps {
+				err := unknownRemoteWrite(fmt.Errorf("mqlite: pipelined receive-deferred returned %d steps, want %d", len(sr.BatchRows), wantSteps))
+				if len(out) > 0 {
+					live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+					return live, true, err
+				}
+				return nil, true, err
+			}
+			qRows := sr.BatchRows[1]
+			if len(qRows) == 0 {
+				e.invalidateLifecycle(q.name)
+				if len(out) > 0 {
+					live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+					return live, true, ErrQueueNotFound
+				}
+				return nil, true, ErrQueueNotFound
+			}
+			current, ok := decodeQueuePipelineRow(qRows[0])
+			if !ok {
+				if len(out) == 0 {
+					return nil, false, nil
+				}
+				break
+			}
+			if lerr := queueLiveAt(current, usedNow); lerr != nil {
+				e.invalidateLifecycle(q.name)
+				if len(out) > 0 {
+					live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+					return live, true, lerr
+				}
+				return nil, true, lerr
+			}
+			if current.lockDurationMs != q.lockDurationMs || current.expiresAtMs != q.expiresAtMs {
+				q = current
+				e.qmu.Lock()
+				e.qcache[q.name] = current
+				e.qmu.Unlock()
+				if retry == 0 {
+					restarted = true
+					continue
+				}
+				if len(out) == 0 {
+					return nil, false, nil
+				}
+				break
+			}
+			restarted = false
+			for i := range chunk {
+				stepRows := sr.BatchRows[2+i]
+				if len(stepRows) == 0 {
+					continue
+				}
+				if len(stepRows) != 1 {
+					err := unknownRemoteWrite(fmt.Errorf("mqlite: pipelined receive-deferred step %d returned %d rows", i, len(stepRows)))
+					if len(out) > 0 {
+						live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+						return live, true, err
+					}
+					return nil, true, err
+				}
+				m, derr := decodeClaimedPipelineRow(stepRows[0], tokens[i])
+				if derr != nil {
+					if len(out) > 0 {
+						live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+						return live, true, derr
+					}
+					return nil, true, derr
+				}
+				out = append(out, m)
+				size, serr := responseMessageBytes(m)
+				if serr != nil {
+					live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+					return live, true, serr
+				}
+				bytes += size
+			}
+			break
+		}
+		if restarted {
+			break
+		}
+		pos = end
+	}
+
+	if len(out) == 0 {
+		return nil, true, nil
+	}
+	live, ferr := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+	return live, true, ferr
+}
+
+func decodeQueuePipelineRow(row []any) (queueRow, bool) {
+	if len(row) != 13 {
+		return queueRow{}, false
+	}
+	qName, ok0 := pipelineRowQueueName(row[0])
+	kind, ok1 := pipelineRowQueueName(row[1])
+	lockDur, ok2 := row[2].(int64)
+	maxDeliv, ok3 := row[3].(int64)
+	defaultTTL, ok4 := row[4].(int64)
+	dle, ok5 := row[5].(int64)
+	dedupWin, ok6 := row[6].(int64)
+	ordering, ok7 := pipelineRowQueueName(row[7])
+	dlqAge, ok8 := row[8].(int64)
+	dlqCnt, ok9 := row[9].(int64)
+	dlqBytes, ok10 := row[10].(int64)
+	lifecycle, ok11 := pipelineRowQueueName(row[11])
+	expiresAt, ok12 := row[12].(int64)
+	if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 || !ok11 || !ok12 {
+		return queueRow{}, false
+	}
+	return queueRow{
+		name:             qName,
+		kind:             kind,
+		lockDurationMs:   lockDur,
+		maxDeliveryCount: int(maxDeliv),
+		defaultTTLMs:     defaultTTL,
+		deadLetterOnExp:  dle != 0,
+		dedupWindowMs:    dedupWin,
+		ordering:         OrderingMode(ordering),
+		dlqMaxAgeMs:      dlqAge,
+		dlqMaxCount:      dlqCnt,
+		dlqMaxBytes:      dlqBytes,
+		lifecycleState:   lifecycle,
+		expiresAtMs:      expiresAt,
+	}, true
 }
 
 // loadQueueRemote loads one queue metadata row on remote HTTP/Hrana via an
@@ -1205,39 +1663,12 @@ func (e *Engine) loadQueueRemote(ctx context.Context, name string) (queueRow, bo
 	if len(sr.Rows) == 0 {
 		return queueRow{}, true, ErrQueueNotFound
 	}
-	if len(sr.Rows) != 1 || len(sr.Rows[0]) != 13 {
+	if len(sr.Rows) != 1 {
 		return queueRow{}, false, nil
 	}
-	row := sr.Rows[0]
-	qName, ok0 := pipelineRowQueueName(row[0])
-	kind, ok1 := pipelineRowQueueName(row[1])
-	lockDur, ok2 := row[2].(int64)
-	maxDeliv, ok3 := row[3].(int64)
-	defaultTTL, ok4 := row[4].(int64)
-	dle, ok5 := row[5].(int64)
-	dedupWin, ok6 := row[6].(int64)
-	ordering, ok7 := pipelineRowQueueName(row[7])
-	dlqAge, ok8 := row[8].(int64)
-	dlqCnt, ok9 := row[9].(int64)
-	dlqBytes, ok10 := row[10].(int64)
-	lifecycle, ok11 := pipelineRowQueueName(row[11])
-	expiresAt, ok12 := row[12].(int64)
-	if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 || !ok11 || !ok12 {
+	qr, ok := decodeQueuePipelineRow(sr.Rows[0])
+	if !ok {
 		return queueRow{}, false, nil
 	}
-	return queueRow{
-		name:             qName,
-		kind:             kind,
-		lockDurationMs:   lockDur,
-		maxDeliveryCount: int(maxDeliv),
-		defaultTTLMs:     defaultTTL,
-		deadLetterOnExp:  dle != 0,
-		dedupWindowMs:    dedupWin,
-		ordering:         OrderingMode(ordering),
-		dlqMaxAgeMs:      dlqAge,
-		dlqMaxCount:      dlqCnt,
-		dlqMaxBytes:      dlqBytes,
-		lifecycleState:   lifecycle,
-		expiresAtMs:      expiresAt,
-	}, true, nil
+	return qr, true, nil
 }

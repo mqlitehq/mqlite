@@ -734,7 +734,7 @@ func (s *Server) handleReceive(w http.ResponseWriter, r *http.Request) {
 	if len(msgs) == 0 {
 		logQuiet(w) // empty receive / idle long-poll → demote to Debug
 	}
-	s.writeReceiveResponse(w, r, msgs, engine.ReceiveMode(req.ReceiveMode) == engine.PeekLock)
+	s.writeReceiveResponse(w, r, req.Queue, msgs, engine.ReceiveMode(req.ReceiveMode) == engine.PeekLock, req.AttemptID == "", engine.StateActive)
 }
 
 func (s *Server) handleReceiveDeferred(w http.ResponseWriter, r *http.Request) {
@@ -750,10 +750,10 @@ func (s *Server) handleReceiveDeferred(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logf(w, "msgs", len(msgs))
-	s.writeReceiveResponse(w, r, msgs, true)
+	s.writeReceiveResponse(w, r, req.Queue, msgs, true, true, engine.StateDeferred)
 }
 
-func (s *Server) writeReceiveResponse(w http.ResponseWriter, r *http.Request, msgs []*engine.Message, checkLease bool) {
+func (s *Server) writeReceiveResponse(w http.ResponseWriter, r *http.Request, queue string, msgs []*engine.Message, checkLease, canRevertFresh bool, originState engine.State) {
 	resp := wire.ReceiveResponse{Messages: make([]wire.Message, len(msgs))}
 	for i, m := range msgs {
 		resp.Messages[i] = wire.FromEngineMessage(m)
@@ -764,23 +764,76 @@ func (s *Server) writeReceiveResponse(w http.ResponseWriter, r *http.Request, ms
 		return
 	}
 	if checkLease && len(msgs) > 0 {
-		var elapsedMs int64
 		tw, hasTW := r.Context().Value(serverTimeWriterKey{}).(*serverTimeResponseWriter)
-		if hasTW && !tw.started.IsZero() {
-			if d := time.Since(tw.started); d > 0 {
-				elapsedMs = d.Milliseconds()
+		for pass := 0; pass < 2; pass++ {
+			var elapsedMs int64
+			if hasTW && !tw.started.IsZero() {
+				if d := time.Since(tw.started); d > 0 {
+					elapsedMs = d.Milliseconds()
+				}
 			}
-		}
-		nowMs := s.serverTimeMs()
-		for _, m := range msgs {
-			if m.LockedUntilMs <= nowMs {
-				s.fail(w, fmt.Errorf("%w: delivery lease expired before response write", engine.ErrUnavailable))
+			nowMs := s.serverTimeMs()
+			liveCount := 0
+			for _, m := range msgs {
+				if m.LockedUntilMs > nowMs {
+					liveCount++
+				}
+			}
+			if liveCount == len(msgs) {
+				if hasTW {
+					tw.pinServerTime(nowMs, elapsedMs)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(append(payload, '\n'))
 				return
 			}
+			if liveCount == 0 {
+				if canRevertFresh {
+					s.eng.RevertUnreturnedExpiredClaims(queue, originState, msgs)
+				}
+				// Claims were already committed in storage; never claim ErrUnavailable
+				// ("no mutation committed"). Report remote-only ErrOutcomeUnknown on
+				// remote backends and internal 500 on local backends.
+				if s.eng.Remote() {
+					s.fail(w, fmt.Errorf("%w: committed delivery lease expired before response write", engine.ErrOutcomeUnknown))
+				} else {
+					s.fail(w, errors.New("mqlite: committed delivery lease expired before response write"))
+				}
+				return
+			}
+			// Partial expiry: preserve and deliver still-live committed members
+			// rather than discarding the entire batch.
+			live := make([]*engine.Message, 0, liveCount)
+			liveResp := wire.ReceiveResponse{Messages: make([]wire.Message, 0, liveCount)}
+			var dropped []*engine.Message
+			for _, m := range msgs {
+				if m.LockedUntilMs > nowMs {
+					live = append(live, m)
+					liveResp.Messages = append(liveResp.Messages, wire.FromEngineMessage(m))
+				} else {
+					dropped = append(dropped, m)
+				}
+			}
+			if canRevertFresh && len(dropped) > 0 {
+				s.eng.RevertUnreturnedExpiredClaims(queue, originState, dropped)
+			}
+			payload, err = json.Marshal(liveResp)
+			if err != nil {
+				s.fail(w, err)
+				return
+			}
+			msgs = live
+			logf(w, "msgs", len(msgs))
 		}
-		if hasTW {
-			tw.pinServerTime(nowMs, elapsedMs)
+		if canRevertFresh {
+			s.eng.RevertUnreturnedExpiredClaims(queue, originState, msgs)
 		}
+		if s.eng.Remote() {
+			s.fail(w, fmt.Errorf("%w: committed delivery lease expired before response write", engine.ErrOutcomeUnknown))
+		} else {
+			s.fail(w, errors.New("mqlite: committed delivery lease expired before response write"))
+		}
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(append(payload, '\n'))

@@ -1099,31 +1099,303 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 			}
 		})
 
-		t.Run("fresh_claim_expires_during_stall_returns_unavailable", func(t *testing.T) {
+		t.Run("fresh_claim_expires_during_stall_reverts_and_never_returns_unavailable", func(t *testing.T) {
+			t.Parallel()
+			for _, maxDC := range []int{1, 2} {
+				maxDC := maxDC
+				t.Run(fmt.Sprintf("dc%d", maxDC), func(t *testing.T) {
+					t.Parallel()
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					f := newSQLiteHranaFixture(t)
+					var clock atomic.Int64
+					clock.Store(3_000_000)
+					var armStall atomic.Bool
+					e := openClockRemote(t, f, &clock, func(body []byte) {
+						if armStall.Load() && bytes.Contains(body, []byte("INSERT OR REPLACE INTO receive_attempts")) {
+							if armStall.CompareAndSwap(true, false) {
+								clock.Add(3500) // exceeds 3000ms LockDuration during DB write RTT
+							}
+						}
+					})
+					if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: maxDC}); err != nil {
+						t.Fatal(err)
+					}
+					seq, err := e.SendOne(ctx, "q", OutMessage{MessageID: "stall-1", Body: []byte("stall")})
+					if err != nil {
+						t.Fatal(err)
+					}
+					armStall.Store(true)
+					got, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, Mode: PeekLock, AttemptID: "att-stall"})
+					if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrUnavailable) || len(got) != 0 {
+						t.Fatalf("expected ErrOutcomeUnknown (not ErrUnavailable) for committed expired claim, got len=%d err=%v", len(got), err)
+					}
+					// CAS revert must have restored the unreturned claim back to active with delivery_count=0.
+					retry, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, Mode: PeekLock, AttemptID: "att-stall"})
+					if err != nil || len(retry) != 1 {
+						t.Fatalf("retry after CAS revert: len=%d err=%v", len(retry), err)
+					}
+					if retry[0].SeqNumber != seq || retry[0].MessageID != "stall-1" || retry[0].DeliveryCount != 1 {
+						t.Fatalf("retry identity/dc mismatch: seq=%d id=%q dc=%d", retry[0].SeqNumber, retry[0].MessageID, retry[0].DeliveryCount)
+					}
+					if err := e.Complete(ctx, "q", retry[0].SeqNumber, retry[0].LockToken); err != nil {
+						t.Fatalf("complete after retry: %v", err)
+					}
+					st, err := e.Stats(ctx, "q")
+					if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+						t.Fatalf("want drained queue with 0 DLQ, got %+v err=%v", st, err)
+					}
+				})
+			}
+		})
+
+		t.Run("fresh_claim_when_sweeper_already_reaped_never_returns_unavailable", func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			f := newSQLiteHranaFixture(t)
 			var clock atomic.Int64
-			clock.Store(3_000_000)
+			clock.Store(3_500_000)
 			var armStall atomic.Bool
 			e := openClockRemote(t, f, &clock, func(body []byte) {
-				if armStall.Load() && bytes.Contains(body, []byte("UPDATE messages")) {
+				if armStall.Load() && bytes.Contains(body, []byte("INSERT OR REPLACE INTO receive_attempts")) {
 					if armStall.CompareAndSwap(true, false) {
-						clock.Add(3500) // exceeds 3000ms LockDuration during DB write RTT
+						clock.Add(3500)
+						// Simulate background reaper already moving the expired dc=1 message to DLQ
+						// before CAS revert executes.
+						_, _ = f.db.Exec(`UPDATE messages SET state='dead_lettered', locked_until=0, lock_token=NULL, dead_letter_reason='MaxDeliveryCountExceeded' WHERE state='locked'`)
 					}
 				}
 			})
-			if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000}); err != nil {
+			if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 1}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := e.SendOne(ctx, "q", OutMessage{MessageID: "stall-1", Body: []byte("stall")}); err != nil {
+			if _, err := e.SendOne(ctx, "q", OutMessage{MessageID: "reaped-1", Body: []byte("r")}); err != nil {
 				t.Fatal(err)
 			}
 			armStall.Store(true)
-			got, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, Mode: PeekLock, AttemptID: "att-stall"})
-			if !errors.Is(err, ErrUnavailable) || len(got) != 0 {
-				t.Fatalf("expected ErrUnavailable for expired fresh claim, got len=%d err=%v", len(got), err)
+			got, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 1, Mode: PeekLock, AttemptID: "att-reaped"})
+			if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrUnavailable) || len(got) != 0 {
+				t.Fatalf("must return ErrOutcomeUnknown (never ErrUnavailable) when already reaped, got len=%d err=%v", len(got), err)
+			}
+			st, err := e.Stats(ctx, "q")
+			if err != nil || st.DeadLettered != 1 {
+				t.Fatalf("expected reaped DLQ row preserved, got %+v err=%v", st, err)
+			}
+		})
+
+		t.Run("remote_receive_deferred_batches_in_one_rtt", func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			f := newSQLiteHranaFixture(t)
+			e := f.openEngine(t, true)
+			if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+				t.Fatal(err)
+			}
+			in := make([]OutMessage, 6)
+			for i := range in {
+				id := fmt.Sprintf("def-%d", i)
+				in[i] = OutMessage{MessageID: id, Body: []byte(id)}
+			}
+			seqs, err := e.Send(ctx, "q", in...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 6, Mode: PeekLock})
+			if err != nil || len(claimed) != 6 {
+				t.Fatalf("initial receive: len=%d err=%v", len(claimed), err)
+			}
+			for _, m := range claimed {
+				if err := e.Defer(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			f.delay.Store(int64(200 * time.Millisecond))
+			beforePosts := f.snapshot().Requests
+			t0 := time.Now()
+			picked, err := e.ReceiveDeferred(ctx, "q", seqs...)
+			elapsed := time.Since(t0)
+			posts := f.snapshot().Requests - beforePosts
+			afterNow := e.now()
+			f.delay.Store(0)
+			if err != nil || len(picked) != 6 {
+				t.Fatalf("remote ReceiveDeferred: len=%d err=%v posts=%d elapsed=%v", len(picked), err, posts, elapsed)
+			}
+			if posts > 2 {
+				t.Fatalf("remote ReceiveDeferred used %d HTTP posts (want <= 2 for 6 seqs)", posts)
+			}
+			for i, m := range picked {
+				if m.SeqNumber != seqs[i] || m.MessageID != in[i].MessageID || m.DeliveryCount != 2 {
+					t.Fatalf("picked[%d] mismatch: %+v", i, m)
+				}
+				if m.LockedUntilMs <= afterNow {
+					t.Fatalf("picked[%d] already expired: until=%d now=%d", i, m.LockedUntilMs, afterNow)
+				}
+				if err := e.Complete(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatalf("complete picked[%d]: %v", i, err)
+				}
+			}
+			st, err := e.Stats(ctx, "q")
+			if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+				t.Fatalf("want drained 0/0 after ReceiveDeferred, got %+v err=%v", st, err)
+			}
+		})
+
+		t.Run("receive_deferred_full_expiry_reverts_and_never_returns_unavailable", func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			f := newSQLiteHranaFixture(t)
+			var clock atomic.Int64
+			clock.Store(6_000_000)
+			var armStall atomic.Bool
+			e := openClockRemote(t, f, &clock, func(body []byte) {
+				if armStall.Load() && bytes.Contains(body, []byte("state='deferred'")) {
+					if armStall.CompareAndSwap(true, false) {
+						clock.Add(3500)
+					}
+				}
+			})
+			if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+				t.Fatal(err)
+			}
+			in := make([]OutMessage, 6)
+			for i := range in {
+				id := fmt.Sprintf("defstall-%d", i)
+				in[i] = OutMessage{MessageID: id, Body: []byte(id)}
+			}
+			seqs, err := e.Send(ctx, "q", in...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 6, Mode: PeekLock})
+			if err != nil || len(claimed) != 6 {
+				t.Fatalf("initial receive: len=%d err=%v", len(claimed), err)
+			}
+			for _, m := range claimed {
+				if err := e.Defer(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			armStall.Store(true)
+			picked, err := e.ReceiveDeferred(ctx, "q", seqs...)
+			if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrUnavailable) || len(picked) != 0 {
+				t.Fatalf("expected ErrOutcomeUnknown (not ErrUnavailable) for stalled ReceiveDeferred, got len=%d err=%v", len(picked), err)
+			}
+			// CAS revert must restore all 6 back to deferred with delivery_count=1 so retry succeeds with dc=2.
+			st, err := e.Stats(ctx, "q")
+			if err != nil || st.Deferred != 6 || st.Locked != 0 || st.DeadLettered != 0 {
+				t.Fatalf("expected all 6 reverted to deferred, got %+v err=%v", st, err)
+			}
+			retry, err := e.ReceiveDeferred(ctx, "q", seqs...)
+			if err != nil || len(retry) != 6 {
+				t.Fatalf("retry ReceiveDeferred: len=%d err=%v", len(retry), err)
+			}
+			for i, m := range retry {
+				if m.SeqNumber != seqs[i] || m.MessageID != in[i].MessageID || m.DeliveryCount != 2 {
+					t.Fatalf("retry[%d] mismatch: %+v", i, m)
+				}
+				if err := e.Complete(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatalf("complete retry[%d]: %v", i, err)
+				}
+			}
+			st, err = e.Stats(ctx, "q")
+			if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+				t.Fatalf("expected drained queue 0/0, got %+v err=%v", st, err)
+			}
+		})
+
+		t.Run("receive_deferred_partial_expiry_preserves_live_and_reverts_expired", func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			var clock atomic.Int64
+			clock.Store(7_000_000)
+			var step atomic.Bool
+			e, err := Open(ctx, Options{
+				DB:                ":memory:",
+				DisableBackground: true,
+				Now: func() int64 {
+					if step.Load() {
+						return clock.Add(800) // each per-item ReceiveDeferred advances 800ms -> items 0-1 expire before item 5 finishes
+					}
+					return clock.Load()
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			if err := e.CreateQueue(ctx, "q", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+				t.Fatal(err)
+			}
+			in := make([]OutMessage, 6)
+			for i := range in {
+				id := fmt.Sprintf("part-%d", i)
+				in[i] = OutMessage{MessageID: id, Body: []byte(id)}
+			}
+			seqs, err := e.Send(ctx, "q", in...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initClaim, err := e.Receive(ctx, "q", ReceiveOptions{MaxMessages: 6, Mode: PeekLock})
+			if err != nil || len(initClaim) != 6 {
+				t.Fatalf("init claim: len=%d err=%v", len(initClaim), err)
+			}
+			for _, m := range initClaim {
+				if err := e.Defer(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			step.Store(true)
+			got, err := e.ReceiveDeferred(ctx, "q", seqs...)
+			step.Store(false)
+			nowAfter := clock.Load()
+			if err != nil {
+				t.Fatalf("partial-expiry ReceiveDeferred should return live subset without error, got err=%v", err)
+			}
+			if len(got) == 0 || len(got) >= 6 {
+				t.Fatalf("expected strict live subset (1..5), got %d", len(got))
+			}
+			seen := map[int64]bool{}
+			for _, m := range got {
+				if m.LockedUntilMs <= nowAfter {
+					t.Fatalf("returned expired member seq=%d until=%d now=%d", m.SeqNumber, m.LockedUntilMs, nowAfter)
+				}
+				if m.DeliveryCount != 2 {
+					t.Fatalf("live member seq=%d dc=%d want 2", m.SeqNumber, m.DeliveryCount)
+				}
+				if err := e.Complete(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatalf("complete live member seq=%d: %v", m.SeqNumber, err)
+				}
+				seen[m.SeqNumber] = true
+			}
+			var missing []int64
+			for _, s := range seqs {
+				if !seen[s] {
+					missing = append(missing, s)
+				}
+			}
+			// Reverted expired items must still be deferred at dc=1 and immediately pickable at dc=2.
+			retry, err := e.ReceiveDeferred(ctx, "q", missing...)
+			if err != nil || len(retry) != len(missing) {
+				t.Fatalf("retry reverted deferred items: got=%d want=%d err=%v", len(retry), len(missing), err)
+			}
+			for _, m := range retry {
+				if m.DeliveryCount != 2 {
+					t.Fatalf("reverted retry seq=%d dc=%d want 2", m.SeqNumber, m.DeliveryCount)
+				}
+				if err := e.Complete(ctx, "q", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatalf("complete reverted retry seq=%d: %v", m.SeqNumber, err)
+				}
+			}
+			st, err := e.Stats(ctx, "q")
+			if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+				t.Fatalf("want all 6 settled with 0 DLQ, got %+v err=%v", st, err)
 			}
 		})
 
@@ -1361,7 +1633,8 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 			for _, l := range leases {
 				dummy = append(dummy, &Message{SeqNumber: l.SeqNumber, LockToken: l.LockToken, LockedUntilMs: l.LockedUntilMs})
 			}
-			return storeAttempt(ctx, tx, "q", "att-legacy-33", PeekLock, dummy, now, now+300000)
+			_, err := storeAttempt(ctx, tx, "q", "att-legacy-33", PeekLock, dummy, now, now+300000)
+			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
