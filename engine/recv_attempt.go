@@ -66,6 +66,7 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 		staleCleared bool
 		refreshed    = q
 		wasReplay    bool
+		storedBlob   string
 	)
 	for attemptPass := 0; attemptPass < 2; attemptPass++ {
 		err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
@@ -75,6 +76,7 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 			out = nil
 			staleCleared = false
 			wasReplay = false
+			storedBlob = ""
 			current := q
 			refreshed = q
 			claimNow := e.now()
@@ -152,9 +154,11 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 					return err
 				}
 				expires := boundedDeadlineMs(now, ttl, current.expiresAtMs)
-				if err := storeAttempt(ctx, tx, current.name, attemptID, mode, msgs, now, expires); err != nil {
+				blob, err := storeAttempt(ctx, tx, current.name, attemptID, mode, msgs, now, expires)
+				if err != nil {
 					return err
 				}
+				storedBlob = blob
 			}
 			out = msgs
 			return nil
@@ -163,18 +167,25 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 			return nil, false, q, err
 		}
 		if mode == PeekLock && len(out) > 0 && hasExpiredPeekLockLease(out, e.now()) {
-			if wasReplay && attemptPass == 0 {
-				// The replay was still valid inside the transaction but crossed its
-				// deadline before returning. Re-run once at e.now() to invalidate the
-				// expired attempt and reclaim fresh leases instead of returning dead ones.
-				q = refreshed
-				continue
+			if wasReplay {
+				if attemptPass == 0 {
+					// The replay was still valid inside the transaction but crossed its
+					// deadline before returning. Re-run once at e.now() to invalidate the
+					// expired attempt and reclaim fresh leases instead of returning dead ones.
+					q = refreshed
+					continue
+				}
+				return nil, false, refreshed, e.committedLeaseExpiredErr()
 			}
-			return nil, false, refreshed, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
+			live, ferr := e.finalizeCommittedFreshPeekLock(refreshed.name, attemptID, storedBlob, StateActive, out, false, 0)
+			if ferr != nil {
+				return nil, false, refreshed, ferr
+			}
+			return live, staleCleared, refreshed, nil
 		}
 		return out, staleCleared, refreshed, nil
 	}
-	return nil, false, refreshed, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
+	return nil, false, refreshed, e.committedLeaseExpiredErr()
 }
 
 // claimConfigEqual compares only metadata consumed by the claim statement. A
@@ -363,7 +374,7 @@ func decodeStoredReceiveAttempt(blob string) (storedReceiveAttempt, error) {
 	return stored, nil
 }
 
-func storeAttempt(ctx context.Context, tx *txn, queue, attemptID string, mode ReceiveMode, msgs []*Message, now, expires int64) error {
+func storeAttempt(ctx context.Context, tx *txn, queue, attemptID string, mode ReceiveMode, msgs []*Message, now, expires int64) (string, error) {
 	stored := storedReceiveAttempt{Version: receiveAttemptFormatVersion, Mode: mode}
 	if mode == ReceiveAndDelete {
 		stored.Messages = msgs
@@ -377,12 +388,13 @@ func storeAttempt(ctx context.Context, tx *txn, queue, attemptID string, mode Re
 	}
 	blob, err := json.Marshal(stored)
 	if err != nil {
-		return err
+		return "", err
 	}
+	blobStr := string(blob)
 	_, err = tx.ExecContext(ctx,
 		`INSERT OR REPLACE INTO receive_attempts(queue,attempt_id,response,created_at,expires_at)
-		 VALUES (?,?,?,?,?)`, queue, attemptID, string(blob), now, expires)
-	return err
+		 VALUES (?,?,?,?,?)`, queue, attemptID, blobStr, now, expires)
+	return blobStr, err
 }
 
 // claimUpToTx is claimUpTo bound to an explicit transaction (idempotent receive).

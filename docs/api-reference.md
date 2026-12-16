@@ -453,8 +453,12 @@ is terminal. Renew and settlement use separate retry policies.
   loop; valid live `receive_attempt_id` retries replay their saved tokens in
   place without claiming new messages, and the broker re-checks lease expiry
   before returning any Peek-Lock HTTP `200` response (reclaiming an attempt that
-  crossed its deadline in flight, or returning retryable `503 unavailable` if a
-  lease expires before response write; see [turso.md](turso.md)).
+  crossed its deadline in flight, preserving still-live members in partial-expiry
+  batches, attempting atomic CAS revert of freshly committed unreturned expired
+  tokens, and returning `503 outcome_unknown` on remote stores or `500 internal`
+  on local stores — never `503 unavailable` after a committed write — if no live
+  leases remain; remote `ReceiveDeferred` batches up to 16 unique sequence numbers
+  per 1-RTT Hrana transaction; see [turso.md](turso.md)).
 - **Response** `ReceiveResponse`: `messages` ([Message]) — each carries a
   `lock_token` to settle with (peek-lock mode).
 
