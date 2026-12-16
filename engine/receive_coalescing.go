@@ -1585,6 +1585,8 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 	}
 
 	for pos := 0; pos < len(unique); {
+		chunkCtx := ctx
+		var minUntil int64
 		if len(out) > 0 {
 			// Stop before starting a subsequent chunk if response budget is met
 			// or earlier committed leases have less than half their lease left;
@@ -1592,15 +1594,19 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 			if bytes >= maxResponseBytes {
 				break
 			}
-			minUntil := out[0].LockedUntilMs
+			minUntil = out[0].LockedUntilMs
 			for _, m := range out[1:] {
 				if m.LockedUntilMs < minUntil {
 					minUntil = m.LockedUntilMs
 				}
 			}
-			if minUntil-e.now() <= q.lockDurationMs/2 {
+			stopRetryAt := minUntil - q.lockDurationMs/2
+			if e.now() >= stopRetryAt {
 				break
 			}
+			// Bound internal SQLITE_BUSY retries on subsequent chunks so retry
+			// backoff/latency cannot exhaust earlier committed leases into DLQ.
+			chunkCtx = withRemoteRetryBudget(ctx, e.now, stopRetryAt)
 		}
 		if probeEnabled && pos >= probedEnd {
 			probeEnd := pos + maxRemoteDeferredProbeBatch
@@ -1626,6 +1632,10 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 				probedSizes = sizes
 				probedEnd = probeEnd
 			}
+			// Re-check earliest committed lease after probe RTT before issuing a write.
+			if len(out) > 0 && minUntil-e.now() <= q.lockDurationMs/2 {
+				break
+			}
 		}
 
 		remainingResp := maxResponseBytes - bytes
@@ -1634,7 +1644,13 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 			chunkResp int64
 			chunkLen  int
 		)
-		for i := pos; i < len(unique) && chunkLen < maxFastBatchClaim; i++ {
+		// Never cross past probedEnd into unprobed indices (otherwise large
+		// payloads beyond the 128-seq probe window would be underestimated).
+		limit := len(unique)
+		if probeEnabled && probedSizes != nil && probedEnd > pos && probedEnd < limit {
+			limit = probedEnd
+		}
+		for i := pos; i < limit && chunkLen < maxFastBatchClaim; i++ {
 			itemRaw, itemResp := worstRaw, worstResp
 			if probedSizes != nil {
 				if est, found := probedSizes[unique[i]]; found {
@@ -1666,7 +1682,7 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 				tokens  []string
 				usedNow int64
 			)
-			sr, handled, err := e.db.pipelineWriteWithPermit(ctx, nil, func() (libsqlcompat.PipelineStmt, bool) {
+			sr, handled, err := e.db.pipelineWriteWithPermit(chunkCtx, nil, func() (libsqlcompat.PipelineStmt, bool) {
 				usedNow = e.now()
 				if err := queueLiveAt(q, usedNow); err != nil {
 					e.invalidateLifecycle(q.name)

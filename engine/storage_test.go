@@ -5878,7 +5878,22 @@ func (f *sqliteHranaFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				results = append(results, map[string]any{"type": "error", "error": f.protocolError(err)})
 			} else {
-				results = append(results, map[string]any{"type": "ok", "response": map[string]any{"type": "execute", "result": result}})
+				maxResp := f.maxBatchResponseBytes.Load()
+				tooLarge := false
+				if maxResp > 0 && request.Stmt.WantRows {
+					if enc, merr := json.Marshal(result); merr == nil && int64(len(enc)) > maxResp {
+						tooLarge = true
+					}
+				}
+				if tooLarge {
+					f.responseTooLargeHits.Add(1)
+					results = append(results, map[string]any{
+						"type":  "error",
+						"error": map[string]any{"message": "Response is too large", "code": "RESPONSE_TOO_LARGE"},
+					})
+				} else {
+					results = append(results, map[string]any{"type": "ok", "response": map[string]any{"type": "execute", "result": result}})
+				}
 			}
 		case "batch":
 			f.mu.Lock()
