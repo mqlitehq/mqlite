@@ -315,6 +315,14 @@ func (e *Embedded) Receive(ctx context.Context, queue string, opts ...RecvOpts) 
 	var err error
 	if len(o.Pick) > 0 {
 		ms, err = e.eng.ReceiveDeferred(ctx, queue, o.Pick...)
+		if err != nil && len(ms) > 0 {
+			// Embedded.Receive drops messages on error; CAS-revert any unreturned
+			// committed prefix locks and never report ErrUnavailable after commit.
+			e.eng.RevertUnreturnedExpiredClaims(queue, engine.StateDeferred, ms)
+			if errors.Is(err, engine.ErrUnavailable) && e.eng.Remote() {
+				err = fmt.Errorf("%w: %s", engine.ErrOutcomeUnknown, err.Error())
+			}
+		}
 	} else {
 		ms, err = e.eng.Receive(ctx, queue, o.toEngine()) // carries AttemptID for idempotent receive
 	}

@@ -16,15 +16,19 @@ import (
 )
 
 const (
-	maxFastBatchClaim       = 16
-	remoteReceiveProbeLimit = maxFastBatchClaim
-	maxFastAttemptLeases    = 32
-	maxFastAttemptBlobBytes = 65536
+	maxFastBatchClaim           = 16
+	remoteReceiveProbeLimit     = maxFastBatchClaim
+	maxFastAttemptLeases        = 32
+	maxFastAttemptBlobBytes     = 65536
+	remoteHranaSafeRawBytes     = 8 << 20
+	maxRemoteDeferredProbeBatch = 128
 
-	maxPendingReceiveGroups = 2
-	maxReceivePipelineItems = 32
-	maxReceivePipelineStmts = 64
-	maxReceivePipelineBytes = 512 << 10
+	maxPendingReceiveGroups          = 2
+	maxReceivePipelineItems          = 32
+	maxReceivePipelineStmts          = 64
+	maxReceivePipelineBytes          = 512 << 10
+	maxReceivePipelineRespBytes      = 4 << 20
+	maxReceivePipelineMemberRawBytes = (1 << 20) + (64 << 10)
 )
 
 type receiveCoalesceOutcome uint8
@@ -36,9 +40,10 @@ const (
 )
 
 type receiveFastPlan struct {
-	queue     queueRow
-	count     int
-	attemptID string
+	queue       queueRow
+	count       int
+	attemptID   string
+	estRawBytes int64
 }
 
 type receiveMemberResult struct {
@@ -66,6 +71,7 @@ type receiveGroup struct {
 	members   []*receiveMember
 	stmts     int
 	bytes     int
+	respBytes int64
 	sealed    bool
 	completed bool
 	panicking bool
@@ -84,7 +90,7 @@ type receiveMember struct {
 	attempt    *storageAttempt
 }
 
-func (e *Engine) maxFastBatchByBudget() int {
+func (e *Engine) worstCaseResponseMsgBytes() int64 {
 	if e.maxMsgBytes <= 0 {
 		return 0
 	}
@@ -96,8 +102,12 @@ func (e *Engine) maxFastBatchByBudget() int {
 	if b64Body < e.maxMsgBytes || b64Body > math.MaxInt64-(64<<10) {
 		return 0
 	}
-	perMsg := b64Body + 64<<10
-	if maxResponseBytes < perMsg {
+	return b64Body + 64<<10
+}
+
+func (e *Engine) maxFastBatchByBudget() int {
+	perMsg := e.worstCaseResponseMsgBytes()
+	if perMsg <= 0 || maxResponseBytes < perMsg {
 		return 0
 	}
 	n := int(maxResponseBytes / perMsg)
@@ -107,22 +117,26 @@ func (e *Engine) maxFastBatchByBudget() int {
 	return n
 }
 
-func receiveMergeSize(plan *receiveFastPlan) (int, int, bool) {
+func receiveMergeSize(plan *receiveFastPlan, defaultMemberRaw int64) (reqBytes int, stmts int, respBytes int64, validPlan bool, mergeable bool) {
 	if plan == nil || plan.count <= 0 || plan.count > maxFastBatchClaim {
-		return 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	if !utf8.ValidString(plan.queue.name) || !utf8.ValidString(plan.attemptID) {
-		return 0, 0, false
+		return 0, 0, 0, false, false
 	}
-	stmts := plan.count
+	stmts = plan.count
 	if plan.attemptID != "" {
 		stmts++
 	}
-	n := 512 + stmts*(512+6*len(plan.queue.name)) + 6*len(plan.attemptID)
-	if n > maxReceivePipelineBytes {
-		return 0, 0, false
+	reqBytes = 512 + stmts*(512+6*len(plan.queue.name)) + 6*len(plan.attemptID)
+	respBytes = plan.estRawBytes
+	if respBytes <= 0 {
+		respBytes = defaultMemberRaw
 	}
-	return n, stmts, true
+	if reqBytes > maxReceivePipelineBytes || respBytes > maxReceivePipelineMemberRawBytes || respBytes > maxReceivePipelineRespBytes {
+		return reqBytes, stmts, respBytes, true, false
+	}
+	return reqBytes, stmts, respBytes, true, true
 }
 
 func (p *receiveFastPlan) buildPipelineStmt(now int64) (libsqlcompat.PipelineStmt, []string, bool) {
@@ -337,9 +351,12 @@ func (e *Engine) coalesceFastReceive(ctx context.Context, plan *receiveFastPlan)
 	if !d.isRemoteHTTP() {
 		return nil, receiveCoalesceSkipped, nil, nil
 	}
-	size, stmtCount, eligible := receiveMergeSize(plan)
-	if !eligible {
+	size, stmtCount, respBytes, validPlan, mergeable := receiveMergeSize(plan, e.maxMsgBytes+(64<<10))
+	if !validPlan {
 		return nil, receiveCoalesceFallbackToTx, nil, nil
+	}
+	if !mergeable {
+		return nil, receiveCoalesceSkipped, nil, nil
 	}
 	d.closeMu.Lock()
 	if d.closing {
@@ -380,7 +397,8 @@ func (e *Engine) coalesceFastReceive(ctx context.Context, plan *receiveFastPlan)
 		if candidate != nil && !candidate.sealed && candidate.ctx.Err() == nil &&
 			len(candidate.members) < maxReceivePipelineItems &&
 			candidate.stmts+stmtCount <= maxReceivePipelineStmts &&
-			candidate.bytes+size <= maxReceivePipelineBytes {
+			candidate.bytes+size <= maxReceivePipelineBytes &&
+			candidate.respBytes+respBytes <= maxReceivePipelineRespBytes {
 			g = candidate
 		}
 	}
@@ -412,6 +430,7 @@ func (e *Engine) coalesceFastReceive(ctx context.Context, plan *receiveFastPlan)
 	g.members = append(g.members, m)
 	g.stmts += stmtCount
 	g.bytes += size
+	g.respBytes += respBytes
 	w.mu.Unlock()
 	d.closeMu.Unlock()
 	if created {
@@ -602,7 +621,7 @@ func (g *receiveGroup) execute(results map[*receiveMember]receiveMemberResult) {
 	for i, m := range batchMembers {
 		sr := stepResults[i]
 		if sr.Err != nil {
-			if d.retryableWrite(sr.Err) {
+			if d.retryableWrite(sr.Err) || libsqlcompat.IsResponseTooLargeRejection(sr.Err) {
 				results[m] = receiveMemberResult{outcome: receiveCoalesceSkipped}
 			} else if remoteWriteMayHaveCommitted(sr.Err) {
 				results[m] = receiveMemberResult{outcome: receiveCoalesceDone, err: unknownRemoteWrite(sr.Err)}
@@ -671,8 +690,8 @@ func (g *receiveGroup) finish(results map[*receiveMember]receiveMemberResult, pa
 	}
 }
 
-func (e *Engine) tryFastReceiveRemote(ctx context.Context, q queueRow, count int, attemptID string) ([]*Message, bool, error) {
-	plan := &receiveFastPlan{queue: q, count: count, attemptID: attemptID}
+func (e *Engine) tryFastReceiveRemote(ctx context.Context, q queueRow, count int, estRawBytes int64, attemptID string) ([]*Message, bool, error) {
+	plan := &receiveFastPlan{queue: q, count: count, attemptID: attemptID, estRawBytes: estRawBytes}
 	msgs, outcome, permit, err := e.coalesceFastReceive(ctx, plan)
 	defer permit.finish()
 	switch outcome {
@@ -685,23 +704,36 @@ func (e *Engine) tryFastReceiveRemote(ctx context.Context, q queueRow, count int
 		return nil, false, nil
 	}
 	epoch := e.observationEpoch()
-	var tokens []string
-	sr, handled, err := e.db.pipelineWriteWithPermit(ctx, permit, func() (libsqlcompat.PipelineStmt, bool) {
-		stmt, t, ok := plan.buildPipelineStmt(e.now())
-		if !ok {
-			e.invalidateLifecycle(q.name)
-			return libsqlcompat.PipelineStmt{}, false
+	curK := count
+	for {
+		curPlan := &receiveFastPlan{queue: q, count: curK, attemptID: attemptID, estRawBytes: estRawBytes}
+		var tokens []string
+		p := permit
+		permit = nil
+		sr, handled, err := e.db.pipelineWriteWithPermit(ctx, p, func() (libsqlcompat.PipelineStmt, bool) {
+			stmt, t, ok := curPlan.buildPipelineStmt(e.now())
+			if !ok {
+				e.invalidateLifecycle(q.name)
+				return libsqlcompat.PipelineStmt{}, false
+			}
+			tokens = t
+			return stmt, true
+		})
+		if !handled {
+			return nil, false, nil
 		}
-		tokens = t
-		return stmt, true
-	})
-	if !handled {
-		return nil, false, nil
+		if err != nil {
+			if curK > 1 && libsqlcompat.IsResponseTooLargeRejection(err) {
+				curK /= 2
+				if curK < 1 {
+					curK = 1
+				}
+				continue
+			}
+			return nil, true, err
+		}
+		return e.applyFastReceiveResult(curPlan, tokens, sr, epoch)
 	}
-	if err != nil {
-		return nil, true, err
-	}
-	return e.applyFastReceiveResult(plan, tokens, sr, epoch)
 }
 
 func parseFastAttemptLeases(attemptBlob string) (storedReceiveAttempt, map[int64]storedReceiveLease, bool) {
@@ -1038,6 +1070,9 @@ func (e *Engine) tryFastReplayAttemptRemoteRead(ctx context.Context, q queueRow,
 		return nil, attemptRemoteNotHandled, nil
 	}
 	if err != nil {
+		if libsqlcompat.IsResponseTooLargeRejection(err) {
+			return nil, attemptRemoteNotHandled, nil
+		}
 		return nil, attemptRemoteDone, err
 	}
 	if len(sr.Rows) != leaseCount {
@@ -1072,7 +1107,7 @@ func (e *Engine) tryFastReplayAttemptRemoteRead(ctx context.Context, q queueRow,
 //   - If any saved lease expired, was settled, or lost ownership, CAS-deletes
 //     the stale attempt row and claims up to wantK (<= 16) fresh messages under
 //     the same AttemptID in the same SQLite transaction.
-func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, max, activeCount int, attemptID, attemptBlob string) ([]*Message, attemptRemoteOutcome, string, error) {
+func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, max int, probe remoteActiveProbe, attemptID, attemptBlob string) ([]*Message, attemptRemoteOutcome, string, error) {
 	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) || !utf8.ValidString(attemptID) || !utf8.ValidString(attemptBlob) {
 		return nil, attemptRemoteNotHandled, "", nil
 	}
@@ -1081,34 +1116,54 @@ func (e *Engine) tryFastReceiveAttemptRemote(ctx context.Context, q queueRow, ma
 		return nil, attemptRemoteNotHandled, "", nil
 	}
 	wantK := 1
-	if activeCount > 0 {
+	if probe.activeCount > 0 {
 		var canFast bool
-		wantK, canFast = e.fastReceiveClaimCount(q, max, activeCount)
+		wantK, _, canFast = e.fastReceiveClaimCount(q, max, probe)
 		if !canFast {
 			return nil, attemptRemoteNotHandled, "", nil
 		}
 	}
 
 	epoch := e.observationEpoch()
+	curK := wantK
 	var (
 		tokens  []string
 		usedNow int64
+		sr      libsqlcompat.PipelineStepResult
 	)
-	sr, handled, err := e.db.pipelineWriteWithPermit(ctx, nil, func() (libsqlcompat.PipelineStmt, bool) {
-		usedNow = e.now()
-		stmt, t, valid := buildAttemptPipelineStmt(q, wantK, attemptID, attemptBlob, stored.Leases, usedNow)
-		if !valid {
-			e.invalidateLifecycle(q.name)
-			return libsqlcompat.PipelineStmt{}, false
+	for {
+		var (
+			handled bool
+			err     error
+		)
+		sr, handled, err = e.db.pipelineWriteWithPermit(ctx, nil, func() (libsqlcompat.PipelineStmt, bool) {
+			usedNow = e.now()
+			stmt, t, valid := buildAttemptPipelineStmt(q, curK, attemptID, attemptBlob, stored.Leases, usedNow)
+			if !valid {
+				e.invalidateLifecycle(q.name)
+				return libsqlcompat.PipelineStmt{}, false
+			}
+			tokens = t
+			return stmt, true
+		})
+		if !handled {
+			return nil, attemptRemoteNotHandled, "", nil
 		}
-		tokens = t
-		return stmt, true
-	})
-	if !handled {
-		return nil, attemptRemoteNotHandled, "", nil
-	}
-	if err != nil {
-		return nil, attemptRemoteDone, "", err
+		if err != nil {
+			if libsqlcompat.IsResponseTooLargeRejection(err) {
+				if curK > 1 {
+					curK /= 2
+					if curK < 1 {
+						curK = 1
+					}
+					continue
+				}
+				return nil, attemptRemoteNotHandled, "", nil
+			}
+			return nil, attemptRemoteDone, "", err
+		}
+		wantK = curK
+		break
 	}
 
 	wantSteps := wantK + 5
@@ -1219,7 +1274,8 @@ func (e *Engine) detachedCleanupContext(timeout time.Duration) (context.Context,
 // Only callers that know the tokens were freshly created by the current request
 // (never replayed from a prior AttemptID response) may invoke this helper.
 func (e *Engine) RevertUnreturnedExpiredClaims(queue string, originState State, expired []*Message) int {
-	return e.revertUnreturnedExpiredClaims(queue, "", "", originState, expired, false, nil)
+	reverted, _ := e.revertUnreturnedExpiredClaims(queue, "", "", originState, expired, false, nil)
+	return reverted
 }
 
 // revertUnreturnedExpiredClaims performs a best-effort atomic CAS revert for
@@ -1229,9 +1285,9 @@ func (e *Engine) RevertUnreturnedExpiredClaims(queue string, originState State, 
 // decrementing delivery_count leaves zero wasted delivery count or premature DLQ.
 // Callers still never return ErrUnavailable because a DB commit did occur and
 // a concurrent sweep may already have transitioned the row before this CAS ran.
-func (e *Engine) revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob string, originState State, expired []*Message, deleteAttempt bool, liveRemaining []*Message) int {
+func (e *Engine) revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob string, originState State, expired []*Message, deleteAttempt bool, liveRemaining []*Message) (int, bool) {
 	if len(expired) == 0 || (originState != StateActive && originState != StateDeferred) {
-		return 0
+		return 0, false
 	}
 	rctx, cancel := e.detachedCleanupContext(2 * time.Second)
 	defer cancel()
@@ -1294,14 +1350,14 @@ func (e *Engine) revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob str
 			if originState == StateActive && reverted > 0 {
 				e.note.notify(queue)
 			}
-			return reverted
+			return reverted, true
 		}
 		if handled {
-			return 0
+			return 0, false
 		}
 	}
 
-	_ = e.inTx(rctx, func(ctx context.Context, tx *txn) error {
+	txErr := e.inTx(rctx, func(ctx context.Context, tx *txn) error {
 		reverted = 0
 		for _, m := range expired {
 			if m == nil || m.SeqNumber <= 0 || m.LockToken == "" {
@@ -1339,36 +1395,62 @@ func (e *Engine) revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob str
 	if originState == StateActive && reverted > 0 {
 		e.note.notify(queue)
 	}
-	return reverted
+	return reverted, txErr == nil
 }
 
 // finalizeCommittedFreshPeekLock ensures a freshly committed Peek-Lock claim
-// never returns already-expired leases, never discards still-live committed
-// members when only a subset expired, never returns ErrUnavailable after a
-// commit, and attempts atomic CAS revert on unreturned expired tokens.
+// never returns already-expired leases (including leases that cross their
+// deadline while an earlier expired subset is being CAS-reverted), never
+// discards still-live committed members when only a subset expired, never
+// returns ErrUnavailable after a commit, and attempts atomic CAS revert on
+// unreturned expired tokens.
 func (e *Engine) finalizeCommittedFreshPeekLock(queue, attemptID, attemptBlob string, originState State, msgs []*Message, recordStats bool, epoch uint64) ([]*Message, error) {
-	live, expired := splitLiveAndExpiredPeekLock(msgs, e.now())
-	if len(expired) == 0 {
-		if recordStats && len(live) > 0 {
-			e.recordMessage(queue, "delivered", int64(len(live)), epoch)
-			var redelivered int64
-			for _, m := range live {
-				if m.DeliveryCount > 1 {
-					redelivered++
-				}
-			}
-			if redelivered > 0 {
-				e.recordMessage(queue, "redelivered", redelivered, epoch)
-			}
+	live := msgs
+	totalReverted := 0
+	currentBlob := attemptBlob
+	if attemptID != "" && currentBlob == "" {
+		currentBlob, _ = encodeCompactPeekLockAttempt(msgs)
+	}
+
+	verifiedClean := false
+	for pass := 0; pass < 6 && len(live) > 0; pass++ {
+		var expired []*Message
+		live, expired = splitLiveAndExpiredPeekLock(live, e.now())
+		if len(expired) == 0 {
+			verifiedClean = true
+			break
 		}
-		return live, nil
+		deleteAttempt := len(live) == 0
+		nextBlob := ""
+		if !deleteAttempt && attemptID != "" && currentBlob != "" {
+			nextBlob, _ = encodeCompactPeekLockAttempt(live)
+		}
+		reverted, committed := e.revertUnreturnedExpiredClaims(queue, attemptID, currentBlob, originState, expired, deleteAttempt, live)
+		totalReverted += reverted
+		if deleteAttempt {
+			currentBlob = ""
+			verifiedClean = true
+			break
+		}
+		if nextBlob != "" && committed {
+			currentBlob = nextBlob
+		}
 	}
-	if attemptID != "" && attemptBlob == "" {
-		attemptBlob, _ = encodeCompactPeekLockAttempt(msgs)
+	if !verifiedClean && len(live) > 0 {
+		// Re-check once after the bounded cleanup passes; if anything still
+		// expired, revert all remaining leases rather than returning a stale one.
+		var lateExpired []*Message
+		live, lateExpired = splitLiveAndExpiredPeekLock(live, e.now())
+		if len(lateExpired) > 0 {
+			allRemaining := append(lateExpired, live...)
+			reverted, _ := e.revertUnreturnedExpiredClaims(queue, attemptID, currentBlob, originState, allRemaining, true, nil)
+			totalReverted += reverted
+			live = nil
+		}
 	}
-	reverted := e.revertUnreturnedExpiredClaims(queue, attemptID, attemptBlob, originState, expired, len(live) == 0, live)
+
 	if recordStats {
-		effectiveDelivered := int64(len(msgs) - reverted)
+		effectiveDelivered := int64(len(msgs) - totalReverted)
 		if effectiveDelivered > 0 {
 			e.recordMessage(queue, "delivered", effectiveDelivered, epoch)
 			if len(live) > 0 {
@@ -1390,9 +1472,76 @@ func (e *Engine) finalizeCommittedFreshPeekLock(queue, attemptID, attemptBlob st
 	return nil, e.committedLeaseExpiredErr()
 }
 
+type deferredSizeEst struct {
+	rawBytes  int64
+	respBytes int64
+}
+
+// remoteProbeDeferredSizes reads exact immutable message payload/property/
+// metadata byte lengths for a bounded slice of sequence numbers on the remote
+// read pool so tryFastReceiveDeferredRemote can size Hrana write chunks below
+// both remoteHranaSafeRawBytes and maxResponseBytes without over-claiming.
+func (e *Engine) remoteProbeDeferredSizes(ctx context.Context, queue string, seqs []int64) (map[int64]deferredSizeEst, bool, error) {
+	if len(seqs) == 0 {
+		return nil, true, nil
+	}
+	inPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(seqs)), ",")
+	query := `SELECT id,
+	                 LENGTH(body) + COALESCE(LENGTH(CAST(properties AS BLOB)), 0)
+	                   + COALESCE(LENGTH(CAST(group_id AS BLOB)), 0)
+	                   + COALESCE(LENGTH(CAST(message_id AS BLOB)), 0)
+	                   + COALESCE(LENGTH(CAST(correlation_id AS BLOB)), 0)
+	                   + COALESCE(LENGTH(CAST(reply_to AS BLOB)), 0)
+	                   + COALESCE(LENGTH(CAST(subject AS BLOB)), 0)
+	                   + COALESCE(LENGTH(CAST(content_type AS BLOB)), 0) + 1024,
+	                 ((LENGTH(body) + 2) / 3) * 4 + COALESCE(LENGTH(CAST(properties AS BLOB)), 0)
+	                   + 6 * (COALESCE(LENGTH(CAST(group_id AS BLOB)), 0)
+	                        + COALESCE(LENGTH(CAST(message_id AS BLOB)), 0)
+	                        + COALESCE(LENGTH(CAST(correlation_id AS BLOB)), 0)
+	                        + COALESCE(LENGTH(CAST(reply_to AS BLOB)), 0)
+	                        + COALESCE(LENGTH(CAST(subject AS BLOB)), 0)
+	                        + COALESCE(LENGTH(CAST(content_type AS BLOB)), 0)) + 1024
+	            FROM messages
+	           WHERE queue=? AND id IN (` + inPlaceholders + `)`
+	args := make([]any, 0, 1+len(seqs))
+	args = append(args, queue)
+	for _, seq := range seqs {
+		args = append(args, seq)
+	}
+	sr, handled, err := e.db.pipelineRead(ctx, func() libsqlcompat.PipelineStmt {
+		return libsqlcompat.PipelineStmt{
+			SQL:      query,
+			Args:     args,
+			WantRows: true,
+		}
+	})
+	if !handled {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	sizes := make(map[int64]deferredSizeEst, len(sr.Rows))
+	for _, row := range sr.Rows {
+		if len(row) != 3 {
+			return nil, false, nil
+		}
+		id, ok0 := row[0].(int64)
+		rawSz, ok1 := row[1].(int64)
+		respSz, ok2 := row[2].(int64)
+		if !ok0 || !ok1 || !ok2 {
+			return nil, false, nil
+		}
+		sizes[id] = deferredSizeEst{rawBytes: rawSz, respBytes: respSz}
+	}
+	return sizes, true, nil
+}
+
 // tryFastReceiveDeferredRemote locks deferred messages by seq in bounded 1-RTT
-// Hrana pipeline transactions (up to 16 unique positive seqs per RTT) instead of
-// running 5 sequential HTTP DB calls per sequence number.
+// Hrana pipeline transactions sized against both remoteHranaSafeRawBytes and
+// maxResponseBytes, adapting chunk sizes on provider RESPONSE_TOO_LARGE
+// rejections and preserving committed prefixes on provably uncommitted later
+// chunk failures.
 func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, seqs []int64) ([]*Message, bool, error) {
 	if !e.db.isRemoteHTTP() || !utf8.ValidString(q.name) {
 		return nil, false, nil
@@ -1419,9 +1568,22 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 
 	epoch := e.observationEpoch()
 	var (
-		out   []*Message
-		bytes int64
+		out             []*Message
+		bytes           int64
+		probedSizes     map[int64]deferredSizeEst
+		probedEnd       int
+		probeEnabled    = len(unique) > 1
+		effectiveMaxRaw = int64(remoteHranaSafeRawBytes)
 	)
+	worstRaw := e.maxMsgBytes + 64<<10
+	if worstRaw <= 0 {
+		worstRaw = 64 << 10
+	}
+	worstResp := e.worstCaseResponseMsgBytes()
+	if worstResp <= 0 {
+		worstResp = maxResponseBytes
+	}
+
 	for pos := 0; pos < len(unique); {
 		if len(out) > 0 {
 			// Stop before starting a subsequent chunk if response budget is met
@@ -1440,13 +1602,66 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 				break
 			}
 		}
-		end := pos + maxFastBatchClaim
-		if end > len(unique) {
-			end = len(unique)
+		if probeEnabled && pos >= probedEnd {
+			probeEnd := pos + maxRemoteDeferredProbeBatch
+			if probeEnd > len(unique) {
+				probeEnd = len(unique)
+			}
+			sizes, ok, perr := e.remoteProbeDeferredSizes(ctx, q.name, unique[pos:probeEnd])
+			if perr != nil {
+				if errors.Is(perr, ErrClosed) || errors.Is(perr, context.Canceled) || errors.Is(perr, context.DeadlineExceeded) {
+					if len(out) > 0 {
+						live, _ := e.finalizeCommittedFreshPeekLock(q.name, "", "", StateDeferred, out, true, epoch)
+						return live, true, perr
+					}
+					return nil, true, perr
+				}
+				// Non-fatal probe error: fall back to conservative per-item estimates.
+				probedSizes = nil
+				probeEnabled = false
+			} else if !ok {
+				probedSizes = nil
+				probeEnabled = false
+			} else {
+				probedSizes = sizes
+				probedEnd = probeEnd
+			}
 		}
+
+		remainingResp := maxResponseBytes - bytes
+		var (
+			chunkRaw  int64
+			chunkResp int64
+			chunkLen  int
+		)
+		for i := pos; i < len(unique) && chunkLen < maxFastBatchClaim; i++ {
+			itemRaw, itemResp := worstRaw, worstResp
+			if probedSizes != nil {
+				if est, found := probedSizes[unique[i]]; found {
+					itemRaw, itemResp = est.rawBytes, est.respBytes
+				} else {
+					itemRaw, itemResp = 1024, 1024
+				}
+			}
+			if chunkLen > 0 && chunkRaw+itemRaw > effectiveMaxRaw {
+				break
+			}
+			chunkLen++
+			chunkRaw += itemRaw
+			chunkResp += itemResp
+			if chunkResp >= remainingResp {
+				break
+			}
+		}
+		if chunkLen == 0 {
+			chunkLen = 1
+		}
+		end := pos + chunkLen
 		chunk := unique[pos:end]
 		restarted := false
-		for retry := 0; retry < 2; retry++ {
+		stopClean := false
+		driftRetries := 0
+		for {
 			var (
 				tokens  []string
 				usedNow int64
@@ -1496,9 +1711,37 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 				if len(out) == 0 {
 					return nil, false, nil
 				}
+				stopClean = true
 				break
 			}
 			if err != nil {
+				if libsqlcompat.IsResponseTooLargeRejection(err) {
+					if halfRaw := chunkRaw / 2; halfRaw > 0 && halfRaw < effectiveMaxRaw {
+						effectiveMaxRaw = halfRaw
+					}
+					if len(chunk) > 1 {
+						nextLen := len(chunk) / 2
+						if nextLen < 1 {
+							nextLen = 1
+						}
+						end = pos + nextLen
+						chunk = unique[pos:end]
+						chunkRaw /= 2
+						continue
+					}
+					if len(out) > 0 {
+						stopClean = true
+						break
+					}
+					return nil, true, err
+				}
+				// A provably uncommitted ErrUnavailable on a subsequent chunk
+				// must return the already-committed prefix cleanly rather than
+				// reporting "no mutation committed" or stranding locks.
+				if len(out) > 0 && errors.Is(err, ErrUnavailable) {
+					stopClean = true
+					break
+				}
 				// Pre-COMMIT definite SQL failure (e.g. trigger error) on chunk 0:
 				// fall back cleanly to the per-item inTx loop so committed-prefix
 				// semantics remain identical across local and remote backends.
@@ -1535,6 +1778,7 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 				if len(out) == 0 {
 					return nil, false, nil
 				}
+				stopClean = true
 				break
 			}
 			if lerr := queueLiveAt(current, usedNow); lerr != nil {
@@ -1550,13 +1794,15 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 				e.qmu.Lock()
 				e.qcache[q.name] = current
 				e.qmu.Unlock()
-				if retry == 0 {
+				if driftRetries == 0 {
+					driftRetries++
 					restarted = true
 					continue
 				}
 				if len(out) == 0 {
 					return nil, false, nil
 				}
+				stopClean = true
 				break
 			}
 			restarted = false
@@ -1591,7 +1837,7 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 			}
 			break
 		}
-		if restarted {
+		if restarted || stopClean {
 			break
 		}
 		pos = end

@@ -1656,3 +1656,511 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
+	t.Run("large_receive_proactive_cap_and_adaptive_halving", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		// Mirror default sqld 10 MiB raw (~13.3 MiB base64 JSON) response cap.
+		f.maxBatchResponseBytes.Store(13 << 20)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "qbig", QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		payload := bytes.Repeat([]byte("A"), 1<<20)
+		for i := 0; i < 16; i++ {
+			if _, err := e.SendOne(ctx, "qbig", OutMessage{MessageID: fmt.Sprintf("b-%02d", i), Body: payload}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Proactive 8 MiB raw cap avoids hitting the 13 MiB JSON cap altogether.
+		batch1, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-big-1"})
+		if err != nil || len(batch1) != 7 {
+			t.Fatalf("proactive large Receive(Max=16): len=%d err=%v, want 7", len(batch1), err)
+		}
+		if hits := f.responseTooLargeHits.Load(); hits != 0 {
+			t.Fatalf("proactive cap hit RESPONSE_TOO_LARGE %d times, want 0", hits)
+		}
+		// Exact AttemptID replay must also stay within the response cap.
+		replay1, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-big-1"})
+		if err != nil || len(replay1) != len(batch1) {
+			t.Fatalf("AttemptID replay of large batch: len=%d err=%v", len(replay1), err)
+		}
+		for i := range batch1 {
+			if replay1[i].SeqNumber != batch1[i].SeqNumber || replay1[i].LockToken != batch1[i].LockToken {
+				t.Fatalf("replay[%d] mismatch", i)
+			}
+			if err := e.Complete(ctx, "qbig", batch1[i].SeqNumber, batch1[i].LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Now tighten the provider cap to 4 MiB JSON (< proactive 8 MiB raw cap)
+		// to verify adaptive halving recovers cleanly while preserving AttemptID.
+		f.maxBatchResponseBytes.Store(4 << 20)
+		batch2, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-tight"})
+		if err != nil || len(batch2) == 0 || len(batch2) > 3 {
+			t.Fatalf("adaptive halving Receive(Max=16, 4MiB cap): len=%d err=%v, want 1..3", len(batch2), err)
+		}
+		if f.responseTooLargeHits.Load() == 0 {
+			t.Fatal("expected tightened 4 MiB cap to exercise RESPONSE_TOO_LARGE adaptive halving")
+		}
+		replay2, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-tight"})
+		if err != nil || len(replay2) != len(batch2) {
+			t.Fatalf("tight-cap AttemptID replay: len=%d err=%v", len(replay2), err)
+		}
+		for i, m := range batch2 {
+			if replay2[i].SeqNumber != m.SeqNumber || replay2[i].LockToken != m.LockToken {
+				t.Fatalf("tight-cap replay[%d] mismatch", i)
+			}
+			if err := e.Complete(ctx, "qbig", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Drain remaining messages cleanly with zero DLQ.
+		for {
+			rem, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock})
+			if err != nil {
+				t.Fatalf("drain remaining: %v", err)
+			}
+			if len(rem) == 0 {
+				break
+			}
+			for _, m := range rem {
+				if err := e.Complete(ctx, "qbig", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		st, err := e.Stats(ctx, "qbig")
+		if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("want drained 0/0, got %+v err=%v", st, err)
+		}
+	})
+
+	t.Run("receive_deferred_mixed_sizes_and_adaptive_halving", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		// Force adaptive halving on the 1 MiB chunk after a small-message prefix commits.
+		f.maxBatchResponseBytes.Store(4 << 20)
+		e := f.openEngine(t, true)
+		for _, mode := range []string{"small-first", "big-first"} {
+			q := "qdef-" + mode
+			if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+				t.Fatal(err)
+			}
+			seqs := make([]int64, 0, 16)
+			for i := 0; i < 16; i++ {
+				sz := 1024
+				if (i < 8) == (mode == "big-first") {
+					sz = 1 << 20
+				}
+				seq, err := e.SendOne(ctx, q, OutMessage{MessageID: fmt.Sprintf("%s-%02d", mode, i), Body: bytes.Repeat([]byte{byte(i + 1)}, sz)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := recvOne(t, e, q)
+				if m.SeqNumber != seq {
+					t.Fatalf("setup seq=%d want %d", m.SeqNumber, seq)
+				}
+				if err := e.Defer(ctx, q, m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+				seqs = append(seqs, seq)
+			}
+			done := map[int64]bool{}
+			for round := 0; round < 16 && len(done) < len(seqs); round++ {
+				var rem []int64
+				for _, s := range seqs {
+					if !done[s] {
+						rem = append(rem, s)
+					}
+				}
+				got, err := e.ReceiveDeferred(ctx, q, rem...)
+				if err != nil || len(got) == 0 {
+					t.Fatalf("%s round %d: len=%d err=%v", mode, round, len(got), err)
+				}
+				for _, m := range got {
+					if m.DeliveryCount != 2 {
+						t.Fatalf("%s seq=%d dc=%d want 2", mode, m.SeqNumber, m.DeliveryCount)
+					}
+					if err := e.Complete(ctx, q, m.SeqNumber, m.LockToken); err != nil {
+						t.Fatal(err)
+					}
+					done[m.SeqNumber] = true
+				}
+			}
+			st, err := e.Stats(ctx, q)
+			if err != nil || len(done) != 16 || st.Total != 0 || st.DeadLettered != 0 {
+				t.Fatalf("%s end: done=%d st=%+v err=%v", mode, len(done), st, err)
+			}
+		}
+		if f.responseTooLargeHits.Load() == 0 {
+			t.Fatal("expected ReceiveDeferred mixed-size test to trigger adaptive halving")
+		}
+	})
+
+	t.Run("receive_deferred_response_budget_parity", func(t *testing.T) {
+		old := maxResponseBytes
+		defer func() { maxResponseBytes = old }()
+
+		// 1. Metadata-heavy small budget (4096 bytes, \x00 properties -> 6x JSON escape).
+		maxResponseBytes = 4096
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "qmeta", QueueConfig{LockDurationMs: 60_000}); err != nil {
+			t.Fatal(err)
+		}
+		item := OutMessage{Body: []byte("x"), Properties: map[string]string{"pad": strings.Repeat("\x00", 800)}}
+		seqs := make([]int64, 0, 5)
+		for i := 0; i < 5; i++ {
+			seq, err := e.SendOne(ctx, "qmeta", item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := recvOne(t, e, "qmeta")
+			if err := e.Defer(ctx, "qmeta", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+			seqs = append(seqs, seq)
+		}
+		got, err := e.ReceiveDeferred(ctx, "qmeta", seqs...)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("metadata budget ReceiveDeferred: len=%d err=%v, want 1", len(got), err)
+		}
+		st, err := e.Stats(ctx, "qmeta")
+		if err != nil || st.Locked != 1 || st.Deferred != 4 {
+			t.Fatalf("metadata budget stats = %+v err=%v, want locked=1 deferred=4", st, err)
+		}
+
+		// 2. Default 32 MiB budget on 32 x 1 MiB deferred messages (crossing item = 24).
+		maxResponseBytes = old
+		if err := e.CreateQueue(ctx, "q32m", QueueConfig{LockDurationMs: 60_000}); err != nil {
+			t.Fatal(err)
+		}
+		big := OutMessage{Body: make([]byte, 1<<20)}
+		seqs32 := make([]int64, 0, 32)
+		for i := 0; i < 32; i++ {
+			seq, err := e.SendOne(ctx, "q32m", big)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := recvOne(t, e, "q32m")
+			if err := e.Defer(ctx, "q32m", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+			seqs32 = append(seqs32, seq)
+		}
+		got32, err := e.ReceiveDeferred(ctx, "q32m", seqs32...)
+		if err != nil || len(got32) != 24 {
+			t.Fatalf("32 MiB budget ReceiveDeferred: len=%d err=%v, want 24", len(got32), err)
+		}
+		st32, err := e.Stats(ctx, "q32m")
+		if err != nil || st32.Locked != 24 || st32.Deferred != 8 {
+			t.Fatalf("32 MiB budget stats = %+v err=%v, want locked=24 deferred=8", st32, err)
+		}
+	})
+
+	t.Run("receive_deferred_later_chunk_busy_returns_committed_prefix", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		var pickChunks, busyInjected atomic.Int64
+		var armed atomic.Bool
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if armed.Load() && bytes.Contains(body, []byte("state='deferred'")) && bytes.Contains(body, []byte("delivery_count=delivery_count+1")) {
+				if pickChunks.Add(1) > 1 {
+					busyInjected.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"results":[{"type":"error","error":{"message":"database is locked","code":"SQLITE_BUSY"}},{"type":"ok","response":{"type":"close"}}]}`))
+					return
+				}
+			}
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.server.URL+r.URL.RequestURI(), bytes.NewReader(body))
+			req.Header = r.Header.Clone()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		defer proxy.Close()
+
+		e, err := Open(ctx, Options{
+			DB:                      "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0",
+			DisableBackground:       true,
+			PreserveUnexpiredLeases: true,
+			Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+
+		if err := e.CreateQueue(ctx, "qbusy", QueueConfig{LockDurationMs: 5000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		in := make([]OutMessage, 17)
+		for i := range in {
+			in[i] = OutMessage{MessageID: fmt.Sprintf("m-%02d", i), Body: []byte("ok")}
+		}
+		seqs, err := e.Send(ctx, "qbusy", in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; n < 17; {
+			ms, err := e.Receive(ctx, "qbusy", ReceiveOptions{MaxMessages: 17 - n, Mode: PeekLock})
+			if err != nil || len(ms) == 0 {
+				t.Fatalf("setup receive: len=%d err=%v", len(ms), err)
+			}
+			for _, m := range ms {
+				if err := e.Defer(ctx, "qbusy", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+				n++
+			}
+		}
+
+		// Chunk 0 commits 16; chunk 1 hits exhausted SQLITE_BUSY -> must return
+		// the 16 live committed messages with err==nil (never ErrUnavailable).
+		armed.Store(true)
+		got, err := e.ReceiveDeferred(ctx, "qbusy", seqs...)
+		armed.Store(false)
+		if err != nil || len(got) != 16 {
+			t.Fatalf("later-chunk BUSY ReceiveDeferred: len=%d err=%v, want 16 with nil err", len(got), err)
+		}
+		if busyInjected.Load() == 0 {
+			t.Fatal("expected injected SQLITE_BUSY on chunk 1")
+		}
+		for _, m := range got {
+			if err := e.Complete(ctx, "qbusy", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatalf("complete committed prefix seq=%d: %v", m.SeqNumber, err)
+			}
+		}
+		// Disable busy injection and verify remaining 1 item completes cleanly.
+		pickChunks.Store(-100)
+		rem, err := e.ReceiveDeferred(ctx, "qbusy", seqs[16])
+		if err != nil || len(rem) != 1 {
+			t.Fatalf("retry remaining deferred item: len=%d err=%v", len(rem), err)
+		}
+		if err := e.Complete(ctx, "qbusy", rem[0].SeqNumber, rem[0].LockToken); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Stats(ctx, "qbusy")
+		if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("want drained 0/0, got %+v err=%v", st, err)
+		}
+	})
+
+	t.Run("receive_deferred_cleanup_delay_rechecks_remaining_leases", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		var clock atomic.Int64
+		clock.Store(9_000_000)
+		var armed atomic.Bool
+		var pickCount, undoCount atomic.Int64
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			isPick := bytes.Contains(body, []byte("state='deferred'")) && bytes.Contains(body, []byte("delivery_count=delivery_count+1"))
+			isUndo := bytes.Contains(body, []byte("delivery_count=delivery_count-1"))
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.server.URL+r.URL.RequestURI(), bytes.NewReader(body))
+			req.Header = r.Header.Clone()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			respBody, _ := io.ReadAll(resp.Body)
+			if armed.Load() {
+				if isPick {
+					switch pickCount.Add(1) {
+					case 1:
+						// Chunk 0 takes 1100ms (still > half of 3000ms lock so chunk 1 runs).
+						clock.Add(1100)
+					case 2:
+						// Chunk 1 takes 2150ms -> chunk 0 expired (-250ms), chunk 1 live (+850ms).
+						clock.Add(2150)
+					}
+				} else if isUndo {
+					// First cleanup takes 1100ms -> chunk 1 ALSO crosses its lease deadline!
+					if undoCount.Add(1) == 1 {
+						clock.Add(1100)
+					}
+				}
+			}
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(respBody)
+		}))
+		defer proxy.Close()
+
+		e, err := Open(ctx, Options{
+			DB:                      "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0",
+			DisableBackground:       true,
+			PreserveUnexpiredLeases: true,
+			Now:                     clock.Load,
+			Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+
+		if err := e.CreateQueue(ctx, "qclean", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		in := make([]OutMessage, 17)
+		for i := range in {
+			in[i] = OutMessage{MessageID: fmt.Sprintf("c-%02d", i), Body: []byte("ok")}
+		}
+		seqs, err := e.Send(ctx, "qclean", in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; n < 17; {
+			ms, err := e.Receive(ctx, "qclean", ReceiveOptions{MaxMessages: 17 - n, Mode: PeekLock})
+			if err != nil || len(ms) == 0 {
+				t.Fatalf("setup receive: len=%d err=%v", len(ms), err)
+			}
+			for _, m := range ms {
+				if err := e.Defer(ctx, "qclean", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+				n++
+			}
+		}
+
+		armed.Store(true)
+		got, err := e.ReceiveDeferred(ctx, "qclean", seqs...)
+		armed.Store(false)
+		if len(got) != 0 || !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("cleanup-delay ReceiveDeferred: len=%d err=%v, want 0 + ErrOutcomeUnknown", len(got), err)
+		}
+		if undoCount.Load() < 2 {
+			t.Fatalf("expected 2 CAS cleanup passes (chunk 0 + newly-expired chunk 1), got %d", undoCount.Load())
+		}
+		st, err := e.Stats(ctx, "qclean")
+		if err != nil || st.Deferred != 17 || st.Locked != 0 || st.DeadLettered != 0 {
+			t.Fatalf("expected all 17 reverted to deferred, got %+v err=%v", st, err)
+		}
+		retry, err := e.ReceiveDeferred(ctx, "qclean", seqs...)
+		if err != nil || len(retry) != 17 {
+			t.Fatalf("retry after full cleanup revert: len=%d err=%v", len(retry), err)
+		}
+		for _, m := range retry {
+			if m.DeliveryCount != 2 {
+				t.Fatalf("retry seq=%d dc=%d want 2", m.SeqNumber, m.DeliveryCount)
+			}
+			if err := e.Complete(ctx, "qclean", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("receive_deferred_later_chunk_outcome_unknown_preserves_prefix", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		var pickChunks atomic.Int64
+		var armed atomic.Bool
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if armed.Load() && bytes.Contains(body, []byte("state='deferred'")) && bytes.Contains(body, []byte("delivery_count=delivery_count+1")) {
+				if pickChunks.Add(1) == 2 {
+					// Simulate ambiguous transport error (HTTP 502) after chunk 1 committed.
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+			}
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.server.URL+r.URL.RequestURI(), bytes.NewReader(body))
+			req.Header = r.Header.Clone()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		defer proxy.Close()
+
+		e, err := Open(ctx, Options{
+			DB:                      "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0",
+			DisableBackground:       true,
+			PreserveUnexpiredLeases: true,
+			Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+
+		if err := e.CreateQueue(ctx, "qunk", QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		in := make([]OutMessage, 17)
+		for i := range in {
+			in[i] = OutMessage{MessageID: fmt.Sprintf("u-%02d", i), Body: []byte("ok")}
+		}
+		seqs, err := e.Send(ctx, "qunk", in...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; n < 17; {
+			ms, err := e.Receive(ctx, "qunk", ReceiveOptions{MaxMessages: 17 - n, Mode: PeekLock})
+			if err != nil || len(ms) == 0 {
+				t.Fatalf("setup receive: len=%d err=%v", len(ms), err)
+			}
+			for _, m := range ms {
+				if err := e.Defer(ctx, "qunk", m.SeqNumber, m.LockToken); err != nil {
+					t.Fatal(err)
+				}
+				n++
+			}
+		}
+
+		armed.Store(true)
+		got, err := e.ReceiveDeferred(ctx, "qunk", seqs...)
+		armed.Store(false)
+		if !errors.Is(err, ErrOutcomeUnknown) || len(got) != 16 {
+			t.Fatalf("later-chunk HTTP 502 ReceiveDeferred: len=%d err=%v, want 16 + ErrOutcomeUnknown", len(got), err)
+		}
+		// Verify RevertUnreturnedExpiredClaims cleanly restores the unreturned prefix.
+		if rev := e.RevertUnreturnedExpiredClaims("qunk", StateDeferred, got); rev != 16 {
+			t.Fatalf("reverted=%d want 16", rev)
+		}
+		st, err := e.Stats(ctx, "qunk")
+		if err != nil || st.Deferred != 17 || st.Locked != 0 {
+			t.Fatalf("after prefix revert: st=%+v err=%v, want deferred=17 locked=0", st, err)
+		}
+	})
+}

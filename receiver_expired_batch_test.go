@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mqlitehq/mqlite/engine"
 	"github.com/mqlitehq/mqlite/wire"
 )
 
@@ -476,4 +478,65 @@ func TestReceiverIsolatesExpiredAndShortLeaseMembersInBatch(t *testing.T) {
 			t.Fatal("expected msg2 with zero upper bound not to be definitely expired")
 		}
 	})
+}
+
+func TestEmbeddedReceiveDeferredRevertsCommittedPrefixOnError(t *testing.T) {
+	ctx := context.Background()
+	emb, err := OpenEmbedded(ctx, t.TempDir()+"/emb-defer.db", WithoutBackground())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emb.Close()
+
+	if err := emb.CreateQueue(ctx, "dq", QueueConfig{LockDuration: 10 * time.Second, MaxDeliveryCount: 2}); err != nil {
+		t.Fatal(err)
+	}
+	seqs, err := emb.Send(ctx, "dq", OutMessage{Body: []byte("a")}, OutMessage{Body: []byte("b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range seqs {
+		ms, err := emb.Receive(ctx, "dq", RecvOpts{Max: 1})
+		if err != nil || len(ms) != 1 {
+			t.Fatalf("setup receive: len=%d err=%v", len(ms), err)
+		}
+		if err := ms[0].Defer(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := emb.Tx(ctx, func(tx *engine.EngineTx) error {
+		_, err := tx.SQL().ExecContext(tx.Context(), fmt.Sprintf(`CREATE TRIGGER reject_second_emb_deferred
+			BEFORE UPDATE OF state ON messages WHEN NEW.id=%d AND NEW.state='locked'
+			BEGIN SELECT RAISE(ABORT, 'injected embedded deferred failure'); END`, seqs[1]))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := emb.Receive(ctx, "dq", RecvOpts{Pick: seqs})
+	if err == nil || len(got) != 0 {
+		t.Fatalf("expected error and nil slice on trigger failure, got len=%d err=%v", len(got), err)
+	}
+	st, err := emb.Stats(ctx, "dq")
+	if err != nil || st.Deferred != 2 || st.Locked != 0 || st.DeadLettered != 0 {
+		t.Fatalf("Embedded.Receive(Pick) leaked committed prefix lock: st=%+v err=%v", st, err)
+	}
+	if err := emb.Tx(ctx, func(tx *engine.EngineTx) error {
+		_, err := tx.SQL().ExecContext(tx.Context(), `DROP TRIGGER reject_second_emb_deferred`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := emb.Receive(ctx, "dq", RecvOpts{Pick: seqs})
+	if err != nil || len(retry) != 2 {
+		t.Fatalf("retry Pick after trigger drop: len=%d err=%v", len(retry), err)
+	}
+	for _, m := range retry {
+		if m.DeliveryCount != 2 {
+			t.Fatalf("retry seq=%d dc=%d want 2", m.SequenceNumber, m.DeliveryCount)
+		}
+		if err := m.Complete(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

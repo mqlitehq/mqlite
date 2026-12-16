@@ -746,6 +746,15 @@ func (s *Server) handleReceiveDeferred(w http.ResponseWriter, r *http.Request) {
 	logf(w, "queue", req.Queue)
 	msgs, err := s.eng.ReceiveDeferred(r.Context(), req.Queue, req.SeqNumbers...)
 	if err != nil {
+		// HTTP error envelopes cannot return a committed message prefix alongside
+		// an error. CAS-revert any unreturned freshly committed locks and never
+		// claim ErrUnavailable ("no mutation committed") after a committed prefix.
+		if len(msgs) > 0 {
+			s.eng.RevertUnreturnedExpiredClaims(req.Queue, engine.StateDeferred, msgs)
+			if errors.Is(err, engine.ErrUnavailable) && s.eng.Remote() {
+				err = fmt.Errorf("%w: %s", engine.ErrOutcomeUnknown, err.Error())
+			}
+		}
 		s.fail(w, err)
 		return
 	}
