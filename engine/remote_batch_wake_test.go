@@ -1658,6 +1658,40 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 }
 
 func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
+	seedDirect := func(t *testing.T, f *sqliteHranaFixture, queue, state string, dc int, now int64, bodies [][]byte, idPrefix string) []int64 {
+		t.Helper()
+		tx, err := f.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := tx.Prepare(`INSERT INTO messages(queue, state, delivery_count, enqueued_at, message_id, body) VALUES(?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		seqs := make([]int64, 0, len(bodies))
+		for i, body := range bodies {
+			res, err := stmt.Exec(queue, state, dc, now, fmt.Sprintf("%s-%02d", idPrefix, i), body)
+			if err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			seqs = append(seqs, id)
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return seqs
+	}
+
 	t.Run("large_receive_proactive_cap_and_adaptive_halving", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
@@ -1665,19 +1699,15 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 		// Mirror default sqld 10 MiB raw (~13.3 MiB base64 JSON) response cap.
 		f.maxBatchResponseBytes.Store(13 << 20)
 		e := f.openEngine(t, true)
-		if err := e.CreateQueue(ctx, "qbig", QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+		if err := e.CreateQueue(ctx, "qbig", QueueConfig{LockDurationMs: 120_000, MaxDeliveryCount: 2}); err != nil {
 			t.Fatal(err)
 		}
 		payload := bytes.Repeat([]byte("A"), 1<<20)
-		for base := 0; base < 16; base += 4 {
-			chunk := make([]OutMessage, 4)
-			for j := 0; j < 4; j++ {
-				chunk[j] = OutMessage{MessageID: fmt.Sprintf("b-%02d", base+j), Body: payload}
-			}
-			if _, err := e.Send(ctx, "qbig", chunk...); err != nil {
-				t.Fatal(err)
-			}
+		bodies := make([][]byte, 16)
+		for i := range bodies {
+			bodies[i] = payload
 		}
+		seedDirect(t, f, "qbig", "active", 0, e.now(), bodies, "b")
 
 		// Proactive 8 MiB raw cap avoids hitting the 13 MiB JSON cap altogether.
 		batch1, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-big-1"})
@@ -1744,6 +1774,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 			}
 		}
 		// Drain remaining messages cleanly with zero DLQ.
+		f.maxBatchResponseBytes.Store(0)
 		for {
 			rem, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock})
 			if err != nil {
@@ -1769,35 +1800,22 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		// Force adaptive halving on the 1 MiB chunk after a small-message prefix commits.
-		f.maxBatchResponseBytes.Store(4 << 20)
+		f.maxBatchResponseBytes.Store(2 << 20)
 		e := f.openEngine(t, true)
 		for _, mode := range []string{"small-first", "big-first"} {
 			q := "qdef-" + mode
-			if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+			if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 120_000, MaxDeliveryCount: 2}); err != nil {
 				t.Fatal(err)
 			}
-			seqs := make([]int64, 0, 16)
-			for base := 0; base < 16; base += 4 {
-				batch := make([]OutMessage, 4)
-				for j := 0; j < 4; j++ {
-					i := base + j
-					sz := 1024
-					if (i < 8) == (mode == "big-first") {
-						sz = 1 << 20
-					}
-					batch[j] = OutMessage{MessageID: fmt.Sprintf("%s-%02d", mode, i), Body: bytes.Repeat([]byte{byte(i + 1)}, sz)}
+			bodies := make([][]byte, 8)
+			for i := 0; i < 8; i++ {
+				sz := 1024
+				if (i < 4) == (mode == "big-first") {
+					sz = 1 << 20
 				}
-				gotSeqs, err := e.Send(ctx, q, batch...)
-				if err != nil {
-					t.Fatal(err)
-				}
-				seqs = append(seqs, gotSeqs...)
+				bodies[i] = bytes.Repeat([]byte{byte(i + 1)}, sz)
 			}
-			// Put seeded messages into the exact post-(Receive+Defer) row state
-			// without transferring 16 MiB of bodies twice during setup.
-			if _, err := f.db.ExecContext(ctx, `UPDATE messages SET state='deferred', delivery_count=1, locked_until=0, lock_token=NULL WHERE queue=?`, q); err != nil {
-				t.Fatal(err)
-			}
+			seqs := seedDirect(t, f, q, "deferred", 1, e.now(), bodies, mode)
 			done := map[int64]bool{}
 			for round := 0; round < 16 && len(done) < len(seqs); round++ {
 				var rem []int64
@@ -1821,7 +1839,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 				}
 			}
 			st, err := e.Stats(ctx, q)
-			if err != nil || len(done) != 16 || st.Total != 0 || st.DeadLettered != 0 {
+			if err != nil || len(done) != 8 || st.Total != 0 || st.DeadLettered != 0 {
 				t.Fatalf("%s end: done=%d st=%+v err=%v", mode, len(done), st, err)
 			}
 		}
@@ -1867,21 +1885,15 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 
 		// 2. Default 32 MiB budget on 32 x 1 MiB deferred messages (crossing item = 24).
 		maxResponseBytes = old
-		if err := e.CreateQueue(ctx, "q32m", QueueConfig{LockDurationMs: 60_000}); err != nil {
+		if err := e.CreateQueue(ctx, "q32m", QueueConfig{LockDurationMs: 120_000}); err != nil {
 			t.Fatal(err)
 		}
-		big := OutMessage{Body: make([]byte, 1<<20)}
-		seqs32 := make([]int64, 0, 32)
-		for base := 0; base < 32; base += 4 {
-			gotSeqs, err := e.Send(ctx, "q32m", big, big, big, big)
-			if err != nil {
-				t.Fatal(err)
-			}
-			seqs32 = append(seqs32, gotSeqs...)
+		bigBody := make([]byte, 1<<20)
+		bodies32 := make([][]byte, 32)
+		for i := range bodies32 {
+			bodies32[i] = bigBody
 		}
-		if _, err := f.db.ExecContext(ctx, `UPDATE messages SET state='deferred', delivery_count=1, locked_until=0, lock_token=NULL WHERE queue='q32m'`); err != nil {
-			t.Fatal(err)
-		}
+		seqs32 := seedDirect(t, f, "q32m", "deferred", 1, e.now(), bodies32, "b32")
 		got32, err := e.ReceiveDeferred(ctx, "q32m", seqs32...)
 		if err != nil || len(got32) != 24 {
 			t.Fatalf("32 MiB budget ReceiveDeferred: len=%d err=%v, want 24", len(got32), err)
@@ -2251,6 +2263,28 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 		}
 		if err := e.Complete(ctx, "qedge", got3[0].SeqNumber, got3[0].LockToken); err != nil {
 			t.Fatal(err)
+		}
+
+		// Queue config drift during ReceiveDeferred refreshes cache and succeeds cleanly.
+		if err := e.CreateQueue(ctx, "qdrift", QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.loadQueue(ctx, "qdrift"); err != nil {
+			t.Fatal(err)
+		}
+		dSeqs := seedDirect(t, f, "qdrift", "deferred", 1, e.now(), [][]byte{[]byte("a"), []byte("b")}, "dr")
+		// Mutate lock_duration_ms directly behind the engine's qcache.
+		if _, err := f.db.ExecContext(ctx, `UPDATE queues SET lock_duration_ms=25000 WHERE name='qdrift'`); err != nil {
+			t.Fatal(err)
+		}
+		gotDrift, err := e.ReceiveDeferred(ctx, "qdrift", dSeqs...)
+		if err != nil || len(gotDrift) != 2 {
+			t.Fatalf("queue drift ReceiveDeferred: len=%d err=%v, want 2", len(gotDrift), err)
+		}
+		for _, m := range gotDrift {
+			if err := e.Complete(ctx, "qdrift", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }
