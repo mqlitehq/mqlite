@@ -354,14 +354,120 @@ func TestExecuteIndependentPipelineValidationAndErrorEdges(t *testing.T) {
 
 	// Direct unit tests for classifyPipelineBatchError fallback branches.
 	fb := errors.New("fallback")
-	if got := classifyPipelineBatchError(json.RawMessage("{"), 2, fb); !errors.Is(got, fb) {
+	twoSteps := []PipelineStmt{{SQL: "BEGIN"}, {SQL: "COMMIT"}}
+	if got := classifyPipelineBatchError(json.RawMessage("{"), twoSteps, fb); !errors.Is(got, fb) {
 		t.Fatalf("malformed JSON returned %v, want fallback", got)
 	}
 	noErrBatch, _ := json.Marshal(hrana.BatchResult{
 		StepResults: make([]*hrana.StmtResult, 3),
 		StepErrors:  make([]*hrana.Error, 3),
 	})
-	if got := classifyPipelineBatchError(noErrBatch, 2, fb); !errors.Is(got, fb) {
+	if got := classifyPipelineBatchError(noErrBatch, twoSteps, fb); !errors.Is(got, fb) {
 		t.Fatalf("no-error batch returned %v, want fallback", got)
+	}
+}
+
+func TestPipelineResponseTooLargeClassification(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/pipeline" {
+			http.NotFound(w, r)
+			return
+		}
+		var req hrana.PipelineRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		code := "RESPONSE_TOO_LARGE"
+		resp := hrana.PipelineResponse{Results: make([]hrana.StreamResult, len(req.Requests))}
+		for i, sr := range req.Requests {
+			if sr.Type == "close" {
+				resp.Results[i] = hrana.StreamResult{Type: "ok", Response: &hrana.StreamResponse{Type: "close"}}
+				continue
+			}
+			resp.Results[i] = hrana.StreamResult{
+				Type:  "error",
+				Error: &hrana.Error{Message: "Response is too large", Code: &code},
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	newExec := func() PipelineExecutor {
+		raw := Connect(srv.URL, "", "", false, "", NewCleanupManager())
+		t.Cleanup(func() { _ = raw.Close() })
+		return raw.(PipelineExecutor)
+	}
+
+	// 1. Transactional batch with non-row-returning COMMIT -> typed rejection.
+	res, err := newExec().ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{Batch: []PipelineStmt{
+			{SQL: "BEGIN", WantRows: false},
+			{SQL: "UPDATE messages SET state='locked' RETURNING id, body", WantRows: true},
+			{SQL: "COMMIT", WantRows: false},
+		}},
+	})
+	if err != nil || len(res) != 1 || res[0].Err == nil || !IsResponseTooLargeRejection(res[0].Err) {
+		t.Fatalf("transactional batch RESPONSE_TOO_LARGE: res=%+v err=%v, want IsResponseTooLargeRejection=true", res, err)
+	}
+
+	// 2. Read-only SELECT / WITH -> typed rejection.
+	res, err = newExec().ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "SELECT id, body FROM messages", WantRows: true},
+	})
+	if err != nil || len(res) != 1 || res[0].Err == nil || !IsResponseTooLargeRejection(res[0].Err) {
+		t.Fatalf("read-only SELECT RESPONSE_TOO_LARGE: res=%+v err=%v, want IsResponseTooLargeRejection=true", res, err)
+	}
+
+	// 3. Single auto-commit UPDATE ... RETURNING -> NOT typed as provably uncommitted.
+	res, err = newExec().ExecuteIndependentPipeline(context.Background(), []PipelineStmt{
+		{SQL: "UPDATE messages SET state='locked' RETURNING id, body", WantRows: true},
+	})
+	if err != nil || len(res) != 1 || res[0].Err == nil || IsResponseTooLargeRejection(res[0].Err) {
+		t.Fatalf("single auto-commit UPDATE RESPONSE_TOO_LARGE: res=%+v err=%v, want IsResponseTooLargeRejection=false", res, err)
+	}
+
+	// 4. Joined errors must never carry IsResponseTooLargeRejection proof.
+	if IsResponseTooLargeRejection(errors.Join(&responseTooLargeRejection{cause: errors.New("too large")}, errors.New("other"))) {
+		t.Fatal("joined error must not satisfy IsResponseTooLargeRejection")
+	}
+
+	// 5. BatchResult step-level RESPONSE_TOO_LARGE before COMMIT with clean ROLLBACK -> typed rejection.
+	rtlCode := "RESPONSE_TOO_LARGE"
+	threeSteps := []PipelineStmt{
+		{SQL: "BEGIN", WantRows: false},
+		{SQL: "UPDATE messages SET state='locked' RETURNING id, body", WantRows: true},
+		{SQL: "COMMIT", WantRows: false},
+	}
+	okStmt := &hrana.StmtResult{Cols: []hrana.Column{}, Rows: [][]hrana.Value{}}
+	preCommitOK, _ := json.Marshal(hrana.BatchResult{
+		StepResults: []*hrana.StmtResult{okStmt, nil, nil, okStmt},
+		StepErrors:  []*hrana.Error{nil, {Message: "Response is too large", Code: &rtlCode}, nil, nil},
+	})
+	if got := classifyPipelineBatchError(preCommitOK, threeSteps, errors.New("fb")); !IsResponseTooLargeRejection(got) {
+		t.Fatalf("pre-commit rolled-back RESPONSE_TOO_LARGE = %v, want typed rejection", got)
+	}
+
+	// 6. BatchResult step-level RESPONSE_TOO_LARGE where ROLLBACK failed -> fallback (untyped).
+	rollbackFailed, _ := json.Marshal(hrana.BatchResult{
+		StepResults: []*hrana.StmtResult{okStmt, nil, nil, nil},
+		StepErrors:  []*hrana.Error{nil, {Message: "Response is too large", Code: &rtlCode}, nil, {Message: "rb fail"}},
+	})
+	if got := classifyPipelineBatchError(rollbackFailed, threeSteps, errors.New("fb")); IsResponseTooLargeRejection(got) {
+		t.Fatalf("failed rollback RESPONSE_TOO_LARGE must stay untyped, got %v", got)
+	}
+
+	// 7. Helper edge cases.
+	if isTransactionalNonReturningCommitBatch([]PipelineStmt{{SQL: "COMMIT"}}) {
+		t.Fatal("single step must not qualify as transactional batch")
+	}
+	if isReadOnlySelectStmt("") || isReadOnlySelectStmt("   ") || !isReadOnlySelectStmt("WITH cte AS (SELECT 1) SELECT * FROM cte") {
+		t.Fatal("isReadOnlySelectStmt edge cases mismatch")
+	}
+	rtl := &responseTooLargeRejection{cause: errors.New("too large")}
+	if rtl.Error() != "too large" || rtl.Unwrap().Error() != "too large" {
+		t.Fatalf("unexpected rtl Error/Unwrap: %q / %v", rtl.Error(), rtl.Unwrap())
 	}
 }

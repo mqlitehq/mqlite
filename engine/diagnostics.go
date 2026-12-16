@@ -92,6 +92,8 @@ func describeError(err error, now int64) (d ErrorDetail) {
 		d.Category, d.Message = "timeout", "Database operation exceeded its deadline or transport timeout."
 	case errors.As(err, &syntax), errors.As(err, &mismatch):
 		d.Category, d.Message = "protocol", "Database provider returned an invalid JSON protocol response."
+	case libsqlcompat.IsResponseTooLargeRejection(err):
+		d.Category, d.Message = "response_too_large", "Database provider rejected the response because it exceeded its size limit."
 	}
 	if d.Message != "" {
 		return d

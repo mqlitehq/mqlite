@@ -2193,12 +2193,12 @@ func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
 	t.Run("partial_expiry_returns_only_live_members", func(t *testing.T) {
 		var pClock atomic.Int64
 		pClock.Store(8_000_000)
-		var advanceEach atomic.Bool
+		var advanceSteps atomic.Int32
 		peng, err := engine.Open(ctx, engine.Options{
 			DB:                ":memory:",
 			DisableBackground: true,
 			Now: func() int64 {
-				if advanceEach.Load() {
+				if advanceSteps.Add(-1) >= 0 {
 					return pClock.Add(800)
 				}
 				return pClock.Load()
@@ -2230,10 +2230,13 @@ func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
 		}
 		ph := server.New(peng, nil).Handler()
 		body, _ := json.Marshal(wire.ReceiveDeferredRequest{Queue: "pq", SeqNumbers: seqs})
-		advanceEach.Store(true)
+		// Advance 800ms across the 6 per-item claims (each item reads Now twice:
+		// checkQueueLiveTx + claim) so early items expire before finalize while
+		// later items stay strictly live.
+		advanceSteps.Store(13)
 		rec := httptest.NewRecorder()
 		ph.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, wire.PathReceiveDeferred, bytes.NewReader(body)))
-		advanceEach.Store(false)
+		advanceSteps.Store(0)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("partial expiry should return 200 with live subset, got status=%d body=%s", rec.Code, rec.Body.String())
 		}
@@ -2285,6 +2288,77 @@ func TestServerReceiveNeverReturnsExpiredServerTimestamp(t *testing.T) {
 		st, err := peng.Stats(ctx, "pq")
 		if err != nil || st.Total != 0 || st.DeadLettered != 0 {
 			t.Fatalf("want 0 total / 0 DLQ, got %+v err=%v", st, err)
+		}
+	})
+
+	t.Run("receive_deferred_reverts_committed_prefix_on_later_error", func(t *testing.T) {
+		ctx := context.Background()
+		dbPath := t.TempDir() + "/defer-err.db"
+		eng, err := engine.Open(ctx, engine.Options{DB: dbPath, DisableBackground: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+		if err := eng.CreateQueue(ctx, "dq", engine.QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		seqs, err := eng.Send(ctx, "dq", engine.OutMessage{Body: []byte("a")}, engine.OutMessage{Body: []byte("b")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range seqs {
+			ms, err := eng.Receive(ctx, "dq", engine.ReceiveOptions{MaxMessages: 1})
+			if err != nil || len(ms) != 1 {
+				t.Fatalf("setup receive: len=%d err=%v", len(ms), err)
+			}
+			if err := eng.Defer(ctx, "dq", ms[0].SeqNumber, ms[0].LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Install a trigger that aborts claiming the 2nd deferred item after the 1st committed.
+		if err := eng.Tx(ctx, func(tx *engine.EngineTx) error {
+			_, err := tx.SQL().ExecContext(tx.Context(), fmt.Sprintf(`CREATE TRIGGER reject_second_deferred
+				BEFORE UPDATE OF state ON messages WHEN NEW.id=%d AND NEW.state='locked'
+				BEGIN SELECT RAISE(ABORT, 'injected deferred failure'); END`, seqs[1]))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := server.New(eng, nil).Handler()
+		body, _ := json.Marshal(wire.ReceiveDeferredRequest{Queue: "dq", SeqNumbers: seqs})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, wire.PathReceiveDeferred, bytes.NewReader(body)))
+		if rec.Code == http.StatusOK {
+			t.Fatalf("expected error status on injected trigger, got 200: %s", rec.Body.String())
+		}
+		// Server must have CAS-reverted seqs[0] so no unreturned lock is stranded.
+		st, err := eng.Stats(ctx, "dq")
+		if err != nil || st.Deferred != 2 || st.Locked != 0 || st.DeadLettered != 0 {
+			t.Fatalf("committed prefix was leaked on HTTP error: st=%+v err=%v, want deferred=2 locked=0", st, err)
+		}
+		if err := eng.Tx(ctx, func(tx *engine.EngineTx) error {
+			_, err := tx.SQL().ExecContext(tx.Context(), `DROP TRIGGER reject_second_deferred`)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, wire.PathReceiveDeferred, bytes.NewReader(body)))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("retry after trigger drop status=%d body=%s", rec2.Code, rec2.Body.String())
+		}
+		var rr wire.ReceiveResponse
+		if err := json.Unmarshal(rec2.Body.Bytes(), &rr); err != nil || len(rr.Messages) != 2 {
+			t.Fatalf("retry messages: %+v err=%v", rr, err)
+		}
+		for _, m := range rr.Messages {
+			if m.DeliveryCount != 2 {
+				t.Fatalf("retry seq=%d dc=%d want 2 (no wasted delivery count)", m.SeqNumber, m.DeliveryCount)
+			}
+			if err := eng.Complete(ctx, "dq", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }

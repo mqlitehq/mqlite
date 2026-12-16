@@ -10,3 +10,9 @@ type PipelineStepResult = httpv2.PipelineStepResult
 
 // PipelineExecutor executes independent statements in one HTTP Hrana round trip.
 type PipelineExecutor = httpv2.PipelineExecutor
+
+// IsResponseTooLargeRejection reports whether err is a typed, provably
+// uncommitted RESPONSE_TOO_LARGE rejection from the Hrana v2 pipeline driver.
+func IsResponseTooLargeRejection(err error) bool {
+	return httpv2.IsResponseTooLargeRejection(err)
+}

@@ -42,6 +42,21 @@ upgrade notes before replacing a broker.
   renewals use 1-round-trip fast paths and coalesce concurrent callers into one
   Hrana pipeline. Empty `Receive` polls start with a read-only probe and take no
   write slot. Local SQLite semantics are unchanged apart from the wake fix below.
+- Fix: remote Peek-Lock `Receive` and `ReceiveDeferred` now size Hrana write
+  batches proactively against both the 32 MiB complete-message response budget
+  and an 8 MiB raw Hrana response target (avoiding `sqld`'s default 10 MiB
+  `RESPONSE_TOO_LARGE` ceiling on large payloads such as `16 × 1 MiB`), cap
+  coalesced receive pipelines by estimated response size, and adaptively halve
+  batch sizes on provably-uncommitted `RESPONSE_TOO_LARGE` rejections while
+  preserving `receive_attempt_id` semantics.
+- Fix: multi-chunk remote `ReceiveDeferred` enforces the complete-message
+  `maxResponseBytes` boundary before every chunk (matching local SQLite for both
+  large bodies and metadata-heavy properties), returns the already-committed
+  live prefix with no error when a subsequent chunk is provably rejected before
+  commit (for example `SQLITE_BUSY` / `ErrUnavailable`), re-verifies remaining
+  live leases after CAS cleanup completes so a slow rollback cannot return an
+  already-expired lease, and CAS-reverts any unreturned committed prefix before
+  returning an HTTP or embedded error envelope.
 - Fix: Peek-Lock `Receive` and `ReceiveDeferred` re-verify lease deadlines
   against the broker clock before returning: an `AttemptID` replay whose leases
   cross expiry during a remote storage RTT atomically reclaims fresh leases under

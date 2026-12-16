@@ -160,8 +160,20 @@ func (h *hranaV2Conn) ExecuteIndependentPipeline(ctx context.Context, stmts []Pi
 		r := reply.Results[i]
 		if r.Error != nil {
 			cause := errors.New(r.Error.Message)
-			if r.Type == "error" && r.Response == nil && r.Error.Code != nil && *r.Error.Code == "SQLITE_BUSY" {
-				out[i].Err = &sqliteBusyRejection{cause: cause}
+			if r.Type == "error" && r.Response == nil && r.Error.Code != nil {
+				switch *r.Error.Code {
+				case "SQLITE_BUSY":
+					out[i].Err = &sqliteBusyRejection{cause: cause}
+				case "RESPONSE_TOO_LARGE":
+					if (len(stmts[i].Batch) > 0 && isTransactionalNonReturningCommitBatch(stmts[i].Batch)) ||
+						(len(stmts[i].Batch) == 0 && isReadOnlySelectStmt(stmts[i].SQL)) {
+						out[i].Err = &responseTooLargeRejection{cause: cause}
+					} else {
+						out[i].Err = cause
+					}
+				default:
+					out[i].Err = cause
+				}
 			} else {
 				out[i].Err = cause
 			}
@@ -178,9 +190,10 @@ func (h *hranaV2Conn) ExecuteIndependentPipeline(ctx context.Context, stmts []Pi
 					return nil, err
 				}
 				// Inspect the validated raw BatchResult to classify definite
-				// rolled-back SQLITE_BUSY rejections safely as retryable while
-				// keeping any ambiguous commit/rollback failure non-retryable.
-				out[i].Err = classifyPipelineBatchError(r.Response.Result, len(stmts[i].Batch), err)
+				// rolled-back SQLITE_BUSY and pre-COMMIT RESPONSE_TOO_LARGE
+				// rejections safely while keeping ambiguous commit/rollback
+				// failures non-retryable.
+				out[i].Err = classifyPipelineBatchError(r.Response.Result, stmts[i].Batch, err)
 				continue
 			}
 			stepRows := make([][][]any, len(stmts[i].Batch))
@@ -201,7 +214,8 @@ func (h *hranaV2Conn) ExecuteIndependentPipeline(ctx context.Context, stmts []Pi
 	return out, nil
 }
 
-func classifyPipelineBatchError(raw json.RawMessage, stepCount int, fallback error) error {
+func classifyPipelineBatchError(raw json.RawMessage, steps []PipelineStmt, fallback error) error {
+	stepCount := len(steps)
 	var res hrana.BatchResult
 	if err := json.Unmarshal(raw, &res); err != nil || len(res.StepErrors) != stepCount+1 || len(res.StepResults) != stepCount+1 {
 		return fallback
@@ -218,11 +232,19 @@ func classifyPipelineBatchError(raw json.RawMessage, stepCount int, fallback err
 	if failIdx < 0 || failErr == nil {
 		return fallback
 	}
-	// Definite non-commit holds only when SQLITE_BUSY occurred either before
+	// Definite non-commit holds only when the error occurred either before
 	// BEGIN succeeded (step 0) OR the conditional ROLLBACK step succeeded cleanly.
-	if failErr.Code != nil && *failErr.Code == "SQLITE_BUSY" {
-		if failIdx == 0 || (res.StepResults[stepCount] != nil && res.StepErrors[stepCount] == nil) {
-			return &sqliteBusyRejection{cause: errors.New(failErr.Message)}
+	if failErr.Code != nil {
+		rolledBack := failIdx == 0 || (res.StepResults[stepCount] != nil && res.StepErrors[stepCount] == nil)
+		switch *failErr.Code {
+		case "SQLITE_BUSY":
+			if rolledBack {
+				return &sqliteBusyRejection{cause: errors.New(failErr.Message)}
+			}
+		case "RESPONSE_TOO_LARGE":
+			if rolledBack && failIdx < stepCount-1 && isTransactionalNonReturningCommitBatch(steps) {
+				return &responseTooLargeRejection{cause: errors.New(failErr.Message)}
+			}
 		}
 	}
 	return fallback

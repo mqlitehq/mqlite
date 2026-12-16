@@ -5607,17 +5607,19 @@ func TestHTTPHranaIssuedRenewalMalformedAcknowledgementIsUnknown(t *testing.T) {
 // It is a finite loopback protocol fixture, not a model of Turso scheduling,
 // replication, durability or capacity. No credentials or external hosts are used.
 type sqliteHranaFixture struct {
-	db           *sql.DB
-	server       *httptest.Server
-	dsn          string
-	delay        atomic.Int64
-	failInsert   atomic.Bool
-	truncateText atomic.Bool
-	mu           sync.Mutex
-	next         int
-	sessions     map[string]*sqliteHranaSession
-	stats        sqliteHranaStats
-	insertHook   func()
+	db                    *sql.DB
+	server                *httptest.Server
+	dsn                   string
+	delay                 atomic.Int64
+	maxBatchResponseBytes atomic.Int64
+	responseTooLargeHits  atomic.Int64
+	failInsert            atomic.Bool
+	truncateText          atomic.Bool
+	mu                    sync.Mutex
+	next                  int
+	sessions              map[string]*sqliteHranaSession
+	stats                 sqliteHranaStats
+	insertHook            func()
 }
 
 type sqliteHranaSession struct {
@@ -5884,6 +5886,9 @@ func (f *sqliteHranaFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			stepResults := make([]any, len(request.Batch.Steps))
 			stepErrors := make([]any, len(request.Batch.Steps))
+			maxResp := f.maxBatchResponseBytes.Load()
+			var batchRespBytes int64
+			tooLarge := false
 			for i, step := range request.Batch.Steps {
 				if !sqliteHranaConditionOK(step.Condition, stepResults, stepErrors) {
 					continue
@@ -5893,9 +5898,30 @@ func (f *sqliteHranaFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 					stepErrors[i] = f.protocolError(err)
 				} else {
 					stepResults[i] = result
+					if maxResp > 0 && step.Stmt.WantRows {
+						if enc, merr := json.Marshal(result); merr == nil {
+							batchRespBytes += int64(len(enc))
+							if batchRespBytes > maxResp {
+								tooLarge = true
+								break
+							}
+						}
+					}
 				}
 			}
-			results = append(results, map[string]any{"type": "ok", "response": map[string]any{"type": "batch", "result": map[string]any{"step_results": stepResults, "step_errors": stepErrors}}})
+			if tooLarge {
+				f.responseTooLargeHits.Add(1)
+				if session.inTx {
+					_, _ = session.conn.ExecContext(context.Background(), "ROLLBACK")
+					session.inTx = false
+				}
+				results = append(results, map[string]any{
+					"type":  "error",
+					"error": map[string]any{"message": "Response is too large", "code": "RESPONSE_TOO_LARGE"},
+				})
+			} else {
+				results = append(results, map[string]any{"type": "ok", "response": map[string]any{"type": "batch", "result": map[string]any{"step_results": stepResults, "step_errors": stepErrors}}})
+			}
 		default:
 			results = append(results, map[string]any{"type": "error", "error": map[string]any{"message": "unsupported loopback request", "code": "SQLITE_ERROR"}})
 		}
@@ -10656,14 +10682,17 @@ func TestRemoteReceivePipelineSameQueueCancelAndEdgeCases(t *testing.T) {
 
 	// 5. Unit coverage for receiveMergeSize, decodeClaimedPipelineRow, applyFastReceiveResult,
 	//    and closed/canceled coalesceFastReceive guards.
-	if _, _, ok := receiveMergeSize(nil); ok {
+	if _, _, _, ok, _ := receiveMergeSize(nil, 1024); ok {
 		t.Fatal("receiveMergeSize(nil) should be false")
 	}
-	if _, _, ok := receiveMergeSize(&receiveFastPlan{queue: queueRow{name: "q"}, count: maxFastBatchClaim + 1}); ok {
+	if _, _, _, ok, _ := receiveMergeSize(&receiveFastPlan{queue: queueRow{name: "q"}, count: maxFastBatchClaim + 1}, 1024); ok {
 		t.Fatal("over-limit batch count should not be merge-eligible")
 	}
-	if _, _, ok := receiveMergeSize(&receiveFastPlan{queue: queueRow{name: "q"}, count: 1, attemptID: "bad-\xff"}); ok {
+	if _, _, _, ok, _ := receiveMergeSize(&receiveFastPlan{queue: queueRow{name: "q"}, count: 1, attemptID: "bad-\xff"}, 1024); ok {
 		t.Fatal("invalid UTF-8 attemptID should not be merge-eligible")
+	}
+	if _, _, _, valid, mergeable := receiveMergeSize(&receiveFastPlan{queue: queueRow{name: "q"}, count: 4, estRawBytes: 4 << 20}, 1024); !valid || mergeable {
+		t.Fatalf("large-payload plan should remain valid for direct 1-RTT but skip coalescing: valid=%v mergeable=%v", valid, mergeable)
 	}
 	if _, err := decodeClaimedPipelineRow([]any{int64(1)}, "tok"); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("narrow claim row err=%v, want ErrOutcomeUnknown", err)

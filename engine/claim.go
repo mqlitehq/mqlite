@@ -358,120 +358,178 @@ func (e *Engine) Receive(ctx context.Context, queue string, opts ReceiveOptions)
 	}
 }
 
+type remoteActiveProbe struct {
+	activeCount  int
+	maxRawBytes  int64
+	sumRawBytes  int64
+	maxRespBytes int64
+	sumRespBytes int64
+	attemptBlob  string
+	hasAttempt   bool
+}
+
 // remoteProbeQueueActive checks queue liveness, up to remoteReceiveProbeLimit
-// claimable active messages, and (when attemptID != "") whether a live
-// receive_attempts record already exists (plus its compact JSON payload when
-// <= maxFastAttemptBlobBytes), using the remote read pool so empty Receive
-// polls — including managed Receiver polls with AttemptID — stay off the
-// single-writer admission queue.
-func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue, attemptID string) (activeCount int, attemptBlob string, hasAttempt bool, err error) {
-	var state string
-	var expiresAt int64
-	var found bool
-	var probeNow int64
+// claimable active messages together with conservative raw and response byte
+// aggregates, and (when attemptID != "") whether a live receive_attempts record
+// already exists (plus its compact JSON payload when <= maxFastAttemptBlobBytes),
+// using the remote read pool so empty Receive polls — including managed Receiver
+// polls with AttemptID — stay off the single-writer admission queue.
+func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue, attemptID string) (remoteActiveProbe, error) {
+	var (
+		state     string
+		expiresAt int64
+		found     bool
+		probeNow  int64
+		probe     remoteActiveProbe
+		err       error
+	)
+	const probeCandCTE = `
+		WITH cand AS (
+			SELECT LENGTH(m.body) + COALESCE(LENGTH(CAST(m.properties AS BLOB)), 0)
+			         + COALESCE(LENGTH(CAST(m.group_id AS BLOB)), 0)
+			         + COALESCE(LENGTH(CAST(m.message_id AS BLOB)), 0)
+			         + COALESCE(LENGTH(CAST(m.correlation_id AS BLOB)), 0)
+			         + COALESCE(LENGTH(CAST(m.reply_to AS BLOB)), 0)
+			         + COALESCE(LENGTH(CAST(m.subject AS BLOB)), 0)
+			         + COALESCE(LENGTH(CAST(m.content_type AS BLOB)), 0) + 1024 AS raw_sz,
+			       ((LENGTH(m.body) + 2) / 3) * 4 + COALESCE(LENGTH(CAST(m.properties AS BLOB)), 0)
+			         + 6 * (COALESCE(LENGTH(CAST(m.group_id AS BLOB)), 0)
+			              + COALESCE(LENGTH(CAST(m.message_id AS BLOB)), 0)
+			              + COALESCE(LENGTH(CAST(m.correlation_id AS BLOB)), 0)
+			              + COALESCE(LENGTH(CAST(m.reply_to AS BLOB)), 0)
+			              + COALESCE(LENGTH(CAST(m.subject AS BLOB)), 0)
+			              + COALESCE(LENGTH(CAST(m.content_type AS BLOB)), 0)) + 1024 AS resp_sz
+			  FROM messages m
+			 WHERE m.queue=? AND m.state='active'
+			   AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
+			 ORDER BY m.id ASC
+			 LIMIT ?
+		),
+		agg AS (
+			SELECT COUNT(*) AS cnt,
+			       COALESCE(MAX(raw_sz), 0) AS max_raw,
+			       COALESCE(SUM(raw_sz), 0) AS sum_raw,
+			       COALESCE(MAX(resp_sz), 0) AS max_resp,
+			       COALESCE(SUM(resp_sz), 0) AS sum_resp
+			  FROM cand
+		)`
 	if attemptID == "" {
-		const probeSQL = `
+		const probeSQL = probeCandCTE + `
 			SELECT q.lifecycle_state, q.expires_at,
-			       (SELECT COUNT(*) FROM (
-			          SELECT 1 FROM messages m
-			           WHERE m.queue=q.name AND m.state='active'
-			             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
-			           LIMIT ?))
-			  FROM queues q
+			       agg.cnt, agg.max_raw, agg.sum_raw, agg.max_resp, agg.sum_resp
+			  FROM queues q, agg
 			 WHERE q.name=?`
 		sr, handled, perr := e.db.pipelineRead(ctx, func() libsqlcompat.PipelineStmt {
 			probeNow = e.now()
 			return libsqlcompat.PipelineStmt{
 				SQL:      probeSQL,
-				Args:     []any{probeNow, probeNow, remoteReceiveProbeLimit, queue},
+				Args:     []any{queue, probeNow, probeNow, remoteReceiveProbeLimit, queue},
 				WantRows: true,
 			}
 		})
 		if handled {
 			if perr != nil {
-				return 0, "", false, perr
+				return remoteActiveProbe{}, perr
 			}
-			if len(sr.Rows) > 0 && len(sr.Rows[0]) == 3 {
+			if len(sr.Rows) > 0 && len(sr.Rows[0]) == 7 {
 				s, sOK := pipelineRowQueueName(sr.Rows[0][0])
 				exp, eOK := sr.Rows[0][1].(int64)
 				cnt, cOK := sr.Rows[0][2].(int64)
-				if !sOK || !eOK || !cOK {
-					return 0, "", false, fmt.Errorf("mqlite: invalid remote probe row")
+				maxRaw, mrOK := sr.Rows[0][3].(int64)
+				sumRaw, srOK := sr.Rows[0][4].(int64)
+				maxResp, mxOK := sr.Rows[0][5].(int64)
+				sumResp, sxOK := sr.Rows[0][6].(int64)
+				if !sOK || !eOK || !cOK || !mrOK || !srOK || !mxOK || !sxOK {
+					return remoteActiveProbe{}, fmt.Errorf("mqlite: invalid remote probe row")
 				}
-				found, state, expiresAt, activeCount = true, s, exp, int(cnt)
+				found, state, expiresAt = true, s, exp
+				probe = remoteActiveProbe{
+					activeCount:  int(cnt),
+					maxRawBytes:  maxRaw,
+					sumRawBytes:  sumRaw,
+					maxRespBytes: maxResp,
+					sumRespBytes: sumResp,
+				}
 			}
 		} else {
 			err = e.db.queryFresh(ctx, probeSQL,
 				func() []any {
 					found = false
-					activeCount = 0
+					probe = remoteActiveProbe{}
 					probeNow = e.now()
-					return []any{probeNow, probeNow, remoteReceiveProbeLimit, queue}
+					return []any{queue, probeNow, probeNow, remoteReceiveProbeLimit, queue}
 				},
 				func(rows *sql.Rows) error {
 					if rows.Next() {
 						found = true
-						return rows.Scan(&state, &expiresAt, &activeCount)
+						return rows.Scan(&state, &expiresAt, &probe.activeCount, &probe.maxRawBytes, &probe.sumRawBytes, &probe.maxRespBytes, &probe.sumRespBytes)
 					}
 					return rows.Err()
 				})
 		}
 	} else {
-		const probeAttemptSQL = `
+		const probeAttemptSQL = probeCandCTE + `
 			SELECT q.lifecycle_state, q.expires_at,
-			       (SELECT COUNT(*) FROM (
-			          SELECT 1 FROM messages m
-			           WHERE m.queue=q.name AND m.state='active'
-			             AND m.visible_at<=? AND (m.expires_at=0 OR m.expires_at>?)
-			           LIMIT ?)),
+			       agg.cnt, agg.max_raw, agg.sum_raw, agg.max_resp, agg.sum_resp,
 			       (SELECT CASE WHEN LENGTH(ra.response) <= ? THEN ra.response ELSE '' END
 			          FROM receive_attempts ra
 			         WHERE ra.queue=q.name AND ra.attempt_id=? AND ra.expires_at>?
 			         LIMIT 1)
-			  FROM queues q
+			  FROM queues q, agg
 			 WHERE q.name=?`
 		sr, handled, perr := e.db.pipelineRead(ctx, func() libsqlcompat.PipelineStmt {
 			probeNow = e.now()
 			return libsqlcompat.PipelineStmt{
 				SQL:      probeAttemptSQL,
-				Args:     []any{probeNow, probeNow, remoteReceiveProbeLimit, maxFastAttemptBlobBytes, attemptID, probeNow, queue},
+				Args:     []any{queue, probeNow, probeNow, remoteReceiveProbeLimit, maxFastAttemptBlobBytes, attemptID, probeNow, queue},
 				WantRows: true,
 			}
 		})
 		if handled {
 			if perr != nil {
-				return 0, "", false, perr
+				return remoteActiveProbe{}, perr
 			}
-			if len(sr.Rows) > 0 && len(sr.Rows[0]) == 4 {
+			if len(sr.Rows) > 0 && len(sr.Rows[0]) == 8 {
 				s, sOK := pipelineRowQueueName(sr.Rows[0][0])
 				exp, eOK := sr.Rows[0][1].(int64)
 				cnt, cOK := sr.Rows[0][2].(int64)
-				blob, blobValid, bOK := pipelineRowNullableString(sr.Rows[0][3])
-				if !sOK || !eOK || !cOK || !bOK {
-					return 0, "", false, fmt.Errorf("mqlite: invalid remote attempt probe row")
+				maxRaw, mrOK := sr.Rows[0][3].(int64)
+				sumRaw, srOK := sr.Rows[0][4].(int64)
+				maxResp, mxOK := sr.Rows[0][5].(int64)
+				sumResp, sxOK := sr.Rows[0][6].(int64)
+				blob, blobValid, bOK := pipelineRowNullableString(sr.Rows[0][7])
+				if !sOK || !eOK || !cOK || !mrOK || !srOK || !mxOK || !sxOK || !bOK {
+					return remoteActiveProbe{}, fmt.Errorf("mqlite: invalid remote attempt probe row")
 				}
-				found, state, expiresAt, activeCount, attemptBlob, hasAttempt = true, s, exp, int(cnt), blob, blobValid
+				found, state, expiresAt = true, s, exp
+				probe = remoteActiveProbe{
+					activeCount:  int(cnt),
+					maxRawBytes:  maxRaw,
+					sumRawBytes:  sumRaw,
+					maxRespBytes: maxResp,
+					sumRespBytes: sumResp,
+					attemptBlob:  blob,
+					hasAttempt:   blobValid,
+				}
 			}
 		} else {
 			var blob sql.NullString
 			err = e.db.queryFresh(ctx, probeAttemptSQL,
 				func() []any {
 					found = false
-					activeCount = 0
-					attemptBlob = ""
-					hasAttempt = false
+					probe = remoteActiveProbe{}
 					blob = sql.NullString{}
 					probeNow = e.now()
-					return []any{probeNow, probeNow, remoteReceiveProbeLimit, maxFastAttemptBlobBytes, attemptID, probeNow, queue}
+					return []any{queue, probeNow, probeNow, remoteReceiveProbeLimit, maxFastAttemptBlobBytes, attemptID, probeNow, queue}
 				},
 				func(rows *sql.Rows) error {
 					if rows.Next() {
 						found = true
-						if serr := rows.Scan(&state, &expiresAt, &activeCount, &blob); serr != nil {
+						if serr := rows.Scan(&state, &expiresAt, &probe.activeCount, &probe.maxRawBytes, &probe.sumRawBytes, &probe.maxRespBytes, &probe.sumRespBytes, &blob); serr != nil {
 							return serr
 						}
-						attemptBlob = blob.String
-						hasAttempt = blob.Valid
+						probe.attemptBlob = blob.String
+						probe.hasAttempt = blob.Valid
 						return nil
 					}
 					return rows.Err()
@@ -479,44 +537,80 @@ func (e *Engine) remoteProbeQueueActive(ctx context.Context, queue, attemptID st
 		}
 	}
 	if err != nil {
-		return 0, "", false, err
+		return remoteActiveProbe{}, err
 	}
 	if !found || state != "active" || (expiresAt > 0 && expiresAt <= probeNow) {
 		e.invalidateLifecycle(queue)
-		return 0, "", false, ErrQueueNotFound
+		return remoteActiveProbe{}, ErrQueueNotFound
 	}
-	return activeCount, attemptBlob, hasAttempt, nil
+	return probe, nil
 }
 
-func (e *Engine) fastReceiveClaimCount(q queueRow, max, activeCount int) (int, bool) {
-	wantK := max
+func (e *Engine) fastReceiveClaimCount(q queueRow, max int, probe remoteActiveProbe) (wantK int, estRawBytes int64, ok bool) {
+	wantK = max
 	if q.ordering == OrderStrictFIFO {
 		wantK = 1
 	}
-	if activeCount > 0 && activeCount < wantK {
-		wantK = activeCount
+	if probe.activeCount > 0 && probe.activeCount < wantK {
+		wantK = probe.activeCount
 	}
 	if wantK <= 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	if wantK == 1 {
-		return 1, true
+		est := probe.maxRawBytes
+		if est <= 0 {
+			est = e.maxMsgBytes + 64<<10
+		}
+		return 1, est, true
 	}
 	// Remote PeekLock Receive uses a bounded 1-RTT Hrana batch up to the
-	// worst-case response byte budget (<= maxFastBatchClaim, 16 by default).
-	// Requests above that cap return up to the bounded batch in one write RTT
-	// instead of falling back to an O(max * RTT) interactive transaction that
-	// stalls the remote writer and can expire early leases before returning.
-	// Only a lowered maxResponseBytes unable to hold even two worst-case
-	// messages falls back to per-row byte accounting in claimRound/claimUpTo.
+	// worst-case response byte budget (<= maxFastBatchClaim, 16 by default) and
+	// within remoteHranaSafeRawBytes so default sqld's 10 MiB response cap is
+	// not exceeded on large payloads. Requests above that cap return a safe
+	// prefix in one write RTT instead of failing or stalling on an O(max * RTT)
+	// interactive transaction.
 	budgetCap := e.maxFastBatchByBudget()
 	if budgetCap < 2 {
-		return 0, false
+		return 0, 0, false
 	}
 	if wantK > budgetCap {
 		wantK = budgetCap
 	}
-	return wantK, true
+	if probe.activeCount > 0 && wantK <= probe.activeCount && probe.sumRespBytes > 0 && probe.sumRespBytes <= maxResponseBytes {
+		// Probed candidates fit inside maxResponseBytes.
+	} else if probe.maxRespBytes > 0 {
+		respCap := int(maxResponseBytes / probe.maxRespBytes)
+		if respCap < 1 {
+			respCap = 1
+		}
+		if wantK > respCap {
+			wantK = respCap
+		}
+	}
+	if probe.activeCount > 0 && wantK <= probe.activeCount && probe.sumRawBytes > 0 && probe.sumRawBytes <= remoteHranaSafeRawBytes {
+		// Probed candidates fit inside remoteHranaSafeRawBytes.
+	} else {
+		perRaw := probe.maxRawBytes
+		if perRaw <= 0 {
+			perRaw = e.maxMsgBytes + 4096
+		}
+		hranaCap := int(remoteHranaSafeRawBytes / perRaw)
+		if hranaCap < 1 {
+			hranaCap = 1
+		}
+		if wantK > hranaCap {
+			wantK = hranaCap
+		}
+	}
+	if probe.activeCount > 0 && wantK >= probe.activeCount && probe.sumRawBytes > 0 {
+		estRawBytes = probe.sumRawBytes
+	} else if probe.maxRawBytes > 0 {
+		estRawBytes = int64(wantK) * probe.maxRawBytes
+	} else {
+		estRawBytes = int64(wantK) * (e.maxMsgBytes + 4096)
+	}
+	return wantK, estRawBytes, true
 }
 
 func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mode ReceiveMode, attemptID string, wokeFromNotify bool) ([]*Message, error) {
@@ -525,7 +619,7 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 	}
 	if attemptID != "" {
 		if wokeFromNotify && mode == PeekLock && (max == 1 || q.ordering == OrderStrictFIFO) && utf8.ValidString(attemptID) {
-			msgs, handled, err := e.tryFastReceiveRemote(ctx, q, 1, attemptID)
+			msgs, handled, err := e.tryFastReceiveRemote(ctx, q, 1, 0, attemptID)
 			if err != nil {
 				return nil, err
 			}
@@ -533,16 +627,16 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 				return msgs, nil
 			}
 		}
-		activeCount, attemptBlob, hasAttempt, err := e.remoteProbeQueueActive(ctx, q.name, attemptID)
+		probe, err := e.remoteProbeQueueActive(ctx, q.name, attemptID)
 		if err != nil {
 			return nil, err
 		}
-		if !hasAttempt && activeCount == 0 {
+		if !probe.hasAttempt && probe.activeCount == 0 {
 			return nil, nil
 		}
 		flightKey := attemptFlightKey{queue: q.name, attemptID: attemptID, mode: mode}
-		if !hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
-			if wantK, ok := e.fastReceiveClaimCount(q, max, activeCount); ok {
+		if !probe.hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
+			if wantK, estRaw, ok := e.fastReceiveClaimCount(q, max, probe); ok {
 				flight, leader, ferr := e.acquireAttemptFlight(ctx, flightKey)
 				if ferr != nil {
 					return nil, ferr
@@ -555,7 +649,7 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 					)
 					func() {
 						defer func() { e.releaseAttemptFlight(flightKey, flight, replayBlob) }()
-						msgs, handled, err = e.tryFastReceiveRemote(ctx, q, wantK, attemptID)
+						msgs, handled, err = e.tryFastReceiveRemote(ctx, q, wantK, estRaw, attemptID)
 						if err == nil && handled && len(msgs) > 0 {
 							replayBlob, _ = encodeCompactPeekLockAttempt(msgs)
 						}
@@ -578,23 +672,23 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 				// Re-probe before opening a write tx so a lost consumer race
 				// re-parks cleanly without acquiring the remote writer, or
 				// picks up a concurrent caller's stored attempt for replay.
-				activeCount, attemptBlob, hasAttempt, err = e.remoteProbeQueueActive(ctx, q.name, attemptID)
+				probe, err = e.remoteProbeQueueActive(ctx, q.name, attemptID)
 				if err != nil {
 					return nil, err
 				}
-				if !hasAttempt && activeCount == 0 {
+				if !probe.hasAttempt && probe.activeCount == 0 {
 					return nil, nil
 				}
 			}
 		}
-		if hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
+		if probe.hasAttempt && mode == PeekLock && utf8.ValidString(attemptID) {
 			// Up to two passes: coalesce concurrent retries for the same
 			// (queue, attemptID) so one leader executes the 1-RTT live-replay /
 			// CAS-delete + bounded-reclaim write batch while concurrent siblings
 			// verify and replay the resulting live batch in parallel on the read pool.
 			prevBlob := ""
-			for pass := 0; pass < 2 && hasAttempt && attemptBlob != "" && attemptBlob != prevBlob; pass++ {
-				prevBlob = attemptBlob
+			for pass := 0; pass < 2 && probe.hasAttempt && probe.attemptBlob != "" && probe.attemptBlob != prevBlob; pass++ {
+				prevBlob = probe.attemptBlob
 				flight, leader, ferr := e.acquireAttemptFlight(ctx, flightKey)
 				if ferr != nil {
 					return nil, ferr
@@ -618,16 +712,16 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 					)
 					func() {
 						defer func() { e.releaseAttemptFlight(flightKey, flight, replayBlob) }()
-						reclaimActive := activeCount
-						msgs, writeOutcome, replayBlob, werr = e.tryFastReceiveAttemptRemote(ctx, q, max, reclaimActive, attemptID, attemptBlob)
+						reclaimProbe := probe
+						msgs, writeOutcome, replayBlob, werr = e.tryFastReceiveAttemptRemote(ctx, q, max, reclaimProbe, attemptID, probe.attemptBlob)
 						if werr == nil && writeOutcome == attemptRemoteReplayExpired {
 							// Replay was still live at usedNow but crossed its deadline
 							// during the remote RTT. Re-run once immediately at e.now()
 							// to CAS-delete the now-expired row and reclaim fresh leases.
-							if max > reclaimActive {
-								reclaimActive = max
+							if max > reclaimProbe.activeCount {
+								reclaimProbe.activeCount = max
 							}
-							msgs, writeOutcome, replayBlob, werr = e.tryFastReceiveAttemptRemote(ctx, q, max, reclaimActive, attemptID, attemptBlob)
+							msgs, writeOutcome, replayBlob, werr = e.tryFastReceiveAttemptRemote(ctx, q, max, reclaimProbe, attemptID, probe.attemptBlob)
 						}
 						if werr != nil || writeOutcome != attemptRemoteDone {
 							replayBlob = ""
@@ -643,16 +737,16 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 						return nil, fmt.Errorf("%w: delivery lease expired before response return", ErrUnavailable)
 					}
 				}
-				activeCount, attemptBlob, hasAttempt, err = e.remoteProbeQueueActive(ctx, q.name, attemptID)
+				probe, err = e.remoteProbeQueueActive(ctx, q.name, attemptID)
 				if err != nil {
 					return nil, err
 				}
-				if !hasAttempt && activeCount == 0 {
+				if !probe.hasAttempt && probe.activeCount == 0 {
 					return nil, nil
 				}
-				if !hasAttempt {
-					if wantK, ok := e.fastReceiveClaimCount(q, max, activeCount); ok {
-						msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, attemptID)
+				if !probe.hasAttempt {
+					if wantK, estRaw, ok := e.fastReceiveClaimCount(q, max, probe); ok {
+						msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, estRaw, attemptID)
 						if err != nil {
 							return nil, err
 						}
@@ -672,16 +766,16 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 			// A fallback path (e.g., legacy >32-lease stale attempt or metadata
 			// drift) cleared the invalid attempt row without running an O(max*RTT)
 			// interactive claim loop. Re-enter the bounded 1-RTT remote claim path.
-			activeCount, attemptBlob, hasAttempt, err = e.remoteProbeQueueActive(ctx, refreshed.name, attemptID)
+			probe, err = e.remoteProbeQueueActive(ctx, refreshed.name, attemptID)
 			if err != nil {
 				return nil, err
 			}
-			if !hasAttempt && activeCount == 0 {
+			if !probe.hasAttempt && probe.activeCount == 0 {
 				return nil, nil
 			}
-			if !hasAttempt {
-				if wantK, ok := e.fastReceiveClaimCount(refreshed, max, activeCount); ok {
-					msgs, handled, err := e.tryFastReceiveRemote(ctx, refreshed, wantK, attemptID)
+			if !probe.hasAttempt {
+				if wantK, estRaw, ok := e.fastReceiveClaimCount(refreshed, max, probe); ok {
+					msgs, handled, err := e.tryFastReceiveRemote(ctx, refreshed, wantK, estRaw, attemptID)
 					if err != nil {
 						return nil, err
 					}
@@ -689,19 +783,19 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 						return msgs, nil
 					}
 				}
-			} else if attemptBlob != "" {
-				msgs, rOut, err := e.tryFastReplayAttemptRemoteRead(ctx, refreshed, attemptID, attemptBlob)
+			} else if probe.attemptBlob != "" {
+				msgs, rOut, err := e.tryFastReplayAttemptRemoteRead(ctx, refreshed, attemptID, probe.attemptBlob)
 				if err != nil {
 					return nil, err
 				}
 				if rOut == attemptRemoteDone {
 					return msgs, nil
 				}
-				reclaimActive := activeCount
-				if rOut == attemptRemoteReplayExpired && reclaimActive < max {
-					reclaimActive = max
+				reclaimProbe := probe
+				if rOut == attemptRemoteReplayExpired && reclaimProbe.activeCount < max {
+					reclaimProbe.activeCount = max
 				}
-				msgs, wOut, _, err := e.tryFastReceiveAttemptRemote(ctx, refreshed, max, reclaimActive, attemptID, attemptBlob)
+				msgs, wOut, _, err := e.tryFastReceiveAttemptRemote(ctx, refreshed, max, reclaimProbe, attemptID, probe.attemptBlob)
 				if err != nil {
 					return nil, err
 				}
@@ -714,7 +808,7 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 		return msgs, nil
 	}
 	if wokeFromNotify && (max == 1 || q.ordering == OrderStrictFIFO) && mode == PeekLock {
-		msgs, handled, err := e.tryFastReceiveRemote(ctx, q, 1, "")
+		msgs, handled, err := e.tryFastReceiveRemote(ctx, q, 1, 0, "")
 		if err != nil {
 			return nil, err
 		}
@@ -723,30 +817,30 @@ func (e *Engine) claimRoundWithHint(ctx context.Context, q queueRow, max int, mo
 		}
 		// Another consumer may have won the notified message, or queue metadata
 		// drifted. Probe on the read pool before opening a write transaction.
-		activeCount, _, _, err := e.remoteProbeQueueActive(ctx, q.name, "")
-		if err != nil || activeCount == 0 {
+		probe, err := e.remoteProbeQueueActive(ctx, q.name, "")
+		if err != nil || probe.activeCount == 0 {
 			return nil, err
 		}
 		return e.claimUpTo(ctx, q, max, mode)
 	}
-	activeCount, _, _, err := e.remoteProbeQueueActive(ctx, q.name, "")
+	probe, err := e.remoteProbeQueueActive(ctx, q.name, "")
 	if err != nil {
 		return nil, err
 	}
-	if activeCount == 0 {
+	if probe.activeCount == 0 {
 		return nil, nil
 	}
 	if mode == PeekLock {
-		if wantK, ok := e.fastReceiveClaimCount(q, max, activeCount); ok {
-			msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, "")
+		if wantK, estRaw, ok := e.fastReceiveClaimCount(q, max, probe); ok {
+			msgs, handled, err := e.tryFastReceiveRemote(ctx, q, wantK, estRaw, "")
 			if err != nil {
 				return nil, err
 			}
 			if handled && len(msgs) > 0 {
 				return msgs, nil
 			}
-			activeCount, _, _, err = e.remoteProbeQueueActive(ctx, q.name, "")
-			if err != nil || activeCount == 0 {
+			probe, err = e.remoteProbeQueueActive(ctx, q.name, "")
+			if err != nil || probe.activeCount == 0 {
 				return nil, err
 			}
 		}
@@ -830,6 +924,11 @@ func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int6
 				continue
 			}
 			if len(out) > 0 {
+				// A provably uncommitted ErrUnavailable on a later item must
+				// not discard earlier committed locks or misreport no-commit.
+				if errors.Is(err, ErrUnavailable) {
+					break
+				}
 				live, _ := e.finalizeCommittedFreshPeekLock(queue, "", "", StateDeferred, out, false, 0)
 				return live, err
 			}
