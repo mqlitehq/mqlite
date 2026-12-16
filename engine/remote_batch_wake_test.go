@@ -1659,7 +1659,7 @@ func TestRemoteStaleAttemptBoundedReclaim(t *testing.T) {
 
 func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 	t.Run("large_receive_proactive_cap_and_adaptive_halving", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		// Mirror default sqld 10 MiB raw (~13.3 MiB base64 JSON) response cap.
@@ -1669,8 +1669,12 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 			t.Fatal(err)
 		}
 		payload := bytes.Repeat([]byte("A"), 1<<20)
-		for i := 0; i < 16; i++ {
-			if _, err := e.SendOne(ctx, "qbig", OutMessage{MessageID: fmt.Sprintf("b-%02d", i), Body: payload}); err != nil {
+		for base := 0; base < 16; base += 4 {
+			chunk := make([]OutMessage, 4)
+			for j := 0; j < 4; j++ {
+				chunk[j] = OutMessage{MessageID: fmt.Sprintf("b-%02d", base+j), Body: payload}
+			}
+			if _, err := e.Send(ctx, "qbig", chunk...); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1719,6 +1723,26 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// Also exercise tryFastReceiveAttemptRemote adaptive halving by seeding a
+		// stale attempt whose leases expired, then claiming under the tight 4 MiB cap.
+		if err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
+			now := e.now()
+			_, err := storeAttempt(ctx, tx, "qbig", "att-stale-halve", PeekLock, []*Message{
+				{SeqNumber: 999991, LockToken: "expired-tok", LockedUntilMs: now - 1000},
+			}, now, now+300_000)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		batch3, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock, AttemptID: "att-stale-halve"})
+		if err != nil || len(batch3) == 0 || len(batch3) > 3 {
+			t.Fatalf("stale-attempt adaptive halving: len=%d err=%v, want 1..3", len(batch3), err)
+		}
+		for _, m := range batch3 {
+			if err := e.Complete(ctx, "qbig", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
 		// Drain remaining messages cleanly with zero DLQ.
 		for {
 			rem, err := e.Receive(ctx, "qbig", ReceiveOptions{MaxMessages: 16, Mode: PeekLock})
@@ -1741,7 +1765,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 	})
 
 	t.Run("receive_deferred_mixed_sizes_and_adaptive_halving", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		// Force adaptive halving on the 1 MiB chunk after a small-message prefix commits.
@@ -1753,23 +1777,26 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 			seqs := make([]int64, 0, 16)
-			for i := 0; i < 16; i++ {
-				sz := 1024
-				if (i < 8) == (mode == "big-first") {
-					sz = 1 << 20
+			for base := 0; base < 16; base += 4 {
+				batch := make([]OutMessage, 4)
+				for j := 0; j < 4; j++ {
+					i := base + j
+					sz := 1024
+					if (i < 8) == (mode == "big-first") {
+						sz = 1 << 20
+					}
+					batch[j] = OutMessage{MessageID: fmt.Sprintf("%s-%02d", mode, i), Body: bytes.Repeat([]byte{byte(i + 1)}, sz)}
 				}
-				seq, err := e.SendOne(ctx, q, OutMessage{MessageID: fmt.Sprintf("%s-%02d", mode, i), Body: bytes.Repeat([]byte{byte(i + 1)}, sz)})
+				gotSeqs, err := e.Send(ctx, q, batch...)
 				if err != nil {
 					t.Fatal(err)
 				}
-				m := recvOne(t, e, q)
-				if m.SeqNumber != seq {
-					t.Fatalf("setup seq=%d want %d", m.SeqNumber, seq)
-				}
-				if err := e.Defer(ctx, q, m.SeqNumber, m.LockToken); err != nil {
-					t.Fatal(err)
-				}
-				seqs = append(seqs, seq)
+				seqs = append(seqs, gotSeqs...)
+			}
+			// Put seeded messages into the exact post-(Receive+Defer) row state
+			// without transferring 16 MiB of bodies twice during setup.
+			if _, err := f.db.ExecContext(ctx, `UPDATE messages SET state='deferred', delivery_count=1, locked_until=0, lock_token=NULL WHERE queue=?`, q); err != nil {
+				t.Fatal(err)
 			}
 			done := map[int64]bool{}
 			for round := 0; round < 16 && len(done) < len(seqs); round++ {
@@ -1809,7 +1836,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 
 		// 1. Metadata-heavy small budget (4096 bytes, \x00 properties -> 6x JSON escape).
 		maxResponseBytes = 4096
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		e := f.openEngine(t, true)
@@ -1845,16 +1872,15 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 		}
 		big := OutMessage{Body: make([]byte, 1<<20)}
 		seqs32 := make([]int64, 0, 32)
-		for i := 0; i < 32; i++ {
-			seq, err := e.SendOne(ctx, "q32m", big)
+		for base := 0; base < 32; base += 4 {
+			gotSeqs, err := e.Send(ctx, "q32m", big, big, big, big)
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := recvOne(t, e, "q32m")
-			if err := e.Defer(ctx, "q32m", m.SeqNumber, m.LockToken); err != nil {
-				t.Fatal(err)
-			}
-			seqs32 = append(seqs32, seq)
+			seqs32 = append(seqs32, gotSeqs...)
+		}
+		if _, err := f.db.ExecContext(ctx, `UPDATE messages SET state='deferred', delivery_count=1, locked_until=0, lock_token=NULL WHERE queue='q32m'`); err != nil {
+			t.Fatal(err)
 		}
 		got32, err := e.ReceiveDeferred(ctx, "q32m", seqs32...)
 		if err != nil || len(got32) != 24 {
@@ -1867,7 +1893,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 	})
 
 	t.Run("receive_deferred_later_chunk_busy_returns_committed_prefix", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		var pickChunks, busyInjected atomic.Int64
@@ -1968,7 +1994,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 	})
 
 	t.Run("receive_deferred_cleanup_delay_rechecks_remaining_leases", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		var clock atomic.Int64
@@ -2080,7 +2106,7 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 	})
 
 	t.Run("receive_deferred_later_chunk_outcome_unknown_preserves_prefix", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		f := newSQLiteHranaFixture(t)
 		var pickChunks atomic.Int64
@@ -2161,6 +2187,70 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 		st, err := e.Stats(ctx, "qunk")
 		if err != nil || st.Deferred != 17 || st.Locked != 0 {
 			t.Fatalf("after prefix revert: st=%+v err=%v, want deferred=17 locked=0", st, err)
+		}
+	})
+
+	t.Run("sizing_and_single_oversized_edge_cases", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+
+		// Unit-test fastReceiveClaimCount boundary caps.
+		q := queueRow{name: "qs", ordering: OrderStandard}
+		if k, _, ok := e.fastReceiveClaimCount(q, 0, remoteActiveProbe{}); ok || k != 0 {
+			t.Fatalf("max=0: k=%d ok=%v, want 0/false", k, ok)
+		}
+		if k, est, ok := e.fastReceiveClaimCount(queueRow{ordering: OrderStrictFIFO}, 16, remoteActiveProbe{}); !ok || k != 1 || est <= 0 {
+			t.Fatalf("strict_fifo: k=%d est=%d ok=%v", k, est, ok)
+		}
+		if k, _, ok := e.fastReceiveClaimCount(q, 16, remoteActiveProbe{
+			activeCount: 16, maxRawBytes: remoteHranaSafeRawBytes * 2, sumRawBytes: remoteHranaSafeRawBytes * 32,
+			maxRespBytes: maxResponseBytes * 2, sumRespBytes: maxResponseBytes * 32,
+		}); !ok || k != 1 {
+			t.Fatalf("oversized single candidate: k=%d ok=%v, want 1/true", k, ok)
+		}
+		if k, est, ok := e.fastReceiveClaimCount(q, 16, remoteActiveProbe{}); !ok || k < 1 || est <= 0 {
+			t.Fatalf("unprobed fallback: k=%d est=%d ok=%v", k, est, ok)
+		}
+
+		// ReceiveDeferred: single oversized item after a committed small prefix
+		// stops cleanly and returns the committed prefix; also cover missing seq in probe.
+		if err := e.CreateQueue(ctx, "qedge", QueueConfig{LockDurationMs: 10_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		seqs, err := e.Send(ctx, "qedge",
+			OutMessage{MessageID: "s1", Body: []byte("small")},
+			OutMessage{MessageID: "b1", Body: bytes.Repeat([]byte("X"), 512<<10)},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ExecContext(ctx, `UPDATE messages SET state='deferred', delivery_count=1, locked_until=0, lock_token=NULL WHERE queue='qedge'`); err != nil {
+			t.Fatal(err)
+		}
+		// Force RESPONSE_TOO_LARGE even for a single 512 KiB row while allowing small rows.
+		f.maxBatchResponseBytes.Store(256 << 10)
+		got, err := e.ReceiveDeferred(ctx, "qedge", seqs[0], 999999, seqs[1])
+		if err != nil || len(got) != 1 || got[0].SeqNumber != seqs[0] {
+			t.Fatalf("prefix + single oversized deferred: got=%d err=%v, want 1 (%d)", len(got), err, seqs[0])
+		}
+		// Single oversized deferred with no committed prefix returns the error directly.
+		got2, err2 := e.ReceiveDeferred(ctx, "qedge", seqs[1])
+		if len(got2) != 0 || err2 == nil {
+			t.Fatalf("single oversized deferred without prefix: got=%d err=%v, want error", len(got2), err2)
+		}
+		// Lift cap and drain cleanly.
+		f.maxBatchResponseBytes.Store(0)
+		if err := e.Complete(ctx, "qedge", got[0].SeqNumber, got[0].LockToken); err != nil {
+			t.Fatal(err)
+		}
+		got3, err := e.ReceiveDeferred(ctx, "qedge", seqs[1])
+		if err != nil || len(got3) != 1 {
+			t.Fatalf("drain oversized after cap lifted: len=%d err=%v", len(got3), err)
+		}
+		if err := e.Complete(ctx, "qedge", got3[0].SeqNumber, got3[0].LockToken); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

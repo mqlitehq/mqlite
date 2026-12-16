@@ -458,4 +458,16 @@ func TestPipelineResponseTooLargeClassification(t *testing.T) {
 	if got := classifyPipelineBatchError(rollbackFailed, threeSteps, errors.New("fb")); IsResponseTooLargeRejection(got) {
 		t.Fatalf("failed rollback RESPONSE_TOO_LARGE must stay untyped, got %v", got)
 	}
+
+	// 7. Helper edge cases.
+	if isTransactionalNonReturningCommitBatch([]PipelineStmt{{SQL: "COMMIT"}}) {
+		t.Fatal("single step must not qualify as transactional batch")
+	}
+	if isReadOnlySelectStmt("") || isReadOnlySelectStmt("   ") || !isReadOnlySelectStmt("WITH cte AS (SELECT 1) SELECT * FROM cte") {
+		t.Fatal("isReadOnlySelectStmt edge cases mismatch")
+	}
+	rtl := &responseTooLargeRejection{cause: errors.New("too large")}
+	if rtl.Error() != "too large" || rtl.Unwrap().Error() != "too large" {
+		t.Fatalf("unexpected rtl Error/Unwrap: %q / %v", rtl.Error(), rtl.Unwrap())
+	}
 }
