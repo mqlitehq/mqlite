@@ -400,7 +400,7 @@ func remoteRetryBudgetErr(lastRetryErr error) error {
 		if wrapped := wrapExhaustedBusy(lastRetryErr); errors.Is(wrapped, ErrUnavailable) {
 			return wrapped
 		}
-		return fmt.Errorf("%w: %v", errRetryBudgetExhausted, lastRetryErr)
+		return fmt.Errorf("%w: %w", errRetryBudgetExhausted, lastRetryErr)
 	}
 	return errRetryBudgetExhausted
 }
