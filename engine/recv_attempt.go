@@ -29,11 +29,17 @@ const recvAttemptTTLFloorMs = 5 * 60 * 1000 // 5 min
 // schema migration.
 const receiveAttemptFormatVersion = 1
 
-// remoteDeleteAttemptMaxBlobBytes bounds the serialized receive_attempts.response
-// JSON persisted for remote ReceiveAndDelete + AttemptID batches below default
-// sqld's 5,000,000-byte SQLITE_MAX_LENGTH string/blob limit (and below its
-// 10 MiB Hrana response limit on replay).
+// remoteDeleteAttemptMaxBlobBytes bounds the exact serialized
+// receive_attempts.response JSON persisted for remote ReceiveAndDelete +
+// AttemptID batches below default sqld's 5,000,000-byte SQLITE_MAX_LENGTH
+// string/blob limit (and below its 10 MiB Hrana response limit on replay).
 const remoteDeleteAttemptMaxBlobBytes int64 = 4_500_000
+
+const deleteAttemptEnvelopeBytes int64 = 64
+
+func isStringOrBlobTooBigErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "string or blob too big")
+}
 
 type storedReceiveAttempt struct {
 	Version  int                  `json:"version"`
@@ -73,8 +79,9 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 		refreshed    = q
 		wasReplay    bool
 		storedBlob   string
+		claimedLen   int
 	)
-	for attemptPass := 0; attemptPass < 2; attemptPass++ {
+	for attemptPass := 0; attemptPass < 6; attemptPass++ {
 		err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
 			// A remote transaction callback may be replayed after a definite failed
 			// statement or commit. Never retain output or refreshed metadata from a
@@ -83,6 +90,7 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 			staleCleared = false
 			wasReplay = false
 			storedBlob = ""
+			claimedLen = 0
 			current := q
 			refreshed = q
 			claimNow := e.now()
@@ -148,6 +156,7 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 				return err
 			}
 			if len(msgs) > 0 {
+				claimedLen = len(msgs)
 				// Preserve the existing attempt lifetime for both modes. Peek-Lock
 				// needs it to cover the lease; ReceiveAndDelete has historically used
 				// the same queue-scoped replay window even though it grants no lease.
@@ -170,6 +179,14 @@ func (e *Engine) claimRoundInternal(ctx context.Context, q queueRow, max int, mo
 			return nil
 		})
 		if err != nil {
+			// Pre-COMMIT SQLITE_MAX_LENGTH rejection on storeAttempt rolled back
+			// the entire transaction cleanly (zero rows deleted). If a provider
+			// enforces a tighter limit than remoteDeleteAttemptMaxBlobBytes,
+			// shrink max and retry with the same AttemptID.
+			if mode == ReceiveAndDelete && claimedLen > 1 && isStringOrBlobTooBigErr(err) {
+				max = claimedLen / 2
+				continue
+			}
 			return nil, false, q, err
 		}
 		if mode == PeekLock && len(out) > 0 && hasExpiredPeekLockLease(out, e.now()) {
@@ -431,34 +448,26 @@ func (e *Engine) claimUpToLiveTx(ctx context.Context, tx *txn, q queueRow, max i
 	return e.claimUpToLiveTxFrom(ctx, tx, q, max, mode, hasAttemptID, nil)
 }
 
-func (e *Engine) claimBatchResponseBudget(mode ReceiveMode, hasAttemptID bool) int64 {
-	budget := maxResponseBytes
-	if e.db.isRemoteHTTP() && mode == ReceiveAndDelete && hasAttemptID {
-		// Reserve room for one worst-case next message so stop-after-crossing
-		// never builds a receive_attempts.response JSON string exceeding
-		// remoteDeleteAttemptMaxBlobBytes (default sqld SQLITE_MAX_LENGTH = 5 MB).
-		softCap := remoteDeleteAttemptMaxBlobBytes - e.worstCaseResponseMsgBytes()
-		if softCap < 1 {
-			softCap = 1
-		}
-		if softCap < budget {
-			budget = softCap
-		}
-	}
-	return budget
-}
-
 // claimUpToLiveTxFrom continues a batch after an optional first claim. Only the
 // first statement in the transaction needs the queue fence and write intent;
 // the same transaction prevents lifecycle/configuration changes while the
 // remaining messages use the smaller hot-path statement.
 func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, max int, mode ReceiveMode, hasAttemptID bool, first *Message) ([]*Message, error) {
-	var out []*Message
-	var bytes int64
-	budget := e.claimBatchResponseBudget(mode, hasAttemptID)
+	var (
+		out             []*Message
+		bytes           int64
+		exactReceiptCap = e.db.isRemoteHTTP() && mode == ReceiveAndDelete && hasAttemptID
+		receiptBytes    = deleteAttemptEnvelopeBytes
+	)
 	for i := 0; i < max; i++ {
 		m := first
 		first = nil
+		useSavepoint := exactReceiptCap && len(out) > 0 && m == nil
+		if useSavepoint {
+			if _, err := tx.ExecContext(ctx, `SAVEPOINT mqlite_rd_next`); err != nil {
+				return out, err
+			}
+		}
 		if m == nil {
 			var err error
 			m, err = e.claimOneTx(ctx, tx, q)
@@ -467,7 +476,35 @@ func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, m
 			}
 		}
 		if m == nil {
+			if useSavepoint {
+				if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT mqlite_rd_next`); err != nil {
+					return out, err
+				}
+			}
 			break
+		}
+		var msgReceiptBytes int64
+		if exactReceiptCap {
+			// Measure exact JSON encoding (including metadata and JSON escapes)
+			// before deleting the row so receive_attempts.response stays strictly
+			// within remoteDeleteAttemptMaxBlobBytes without guesswork.
+			storedCopy := *m
+			storedCopy.LockToken = ""
+			storedCopy.LockedUntilMs = 0
+			enc, merr := json.Marshal(&storedCopy)
+			if merr != nil {
+				return out, merr
+			}
+			msgReceiptBytes = int64(len(enc))
+			if useSavepoint && receiptBytes+1+msgReceiptBytes > remoteDeleteAttemptMaxBlobBytes {
+				if _, rerr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT mqlite_rd_next`); rerr != nil {
+					return out, rerr
+				}
+				if _, rerr := tx.ExecContext(ctx, `RELEASE SAVEPOINT mqlite_rd_next`); rerr != nil {
+					return out, rerr
+				}
+				break
+			}
 		}
 		if mode == ReceiveAndDelete {
 			if _, err := tx.ExecContext(ctx,
@@ -478,7 +515,15 @@ func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, m
 			m.LockToken = ""
 			m.LockedUntilMs = 0 // The row is gone; neither response nor attempt replay grants a lease.
 		}
+		if useSavepoint {
+			if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT mqlite_rd_next`); err != nil {
+				return out, err
+			}
+		}
 		out = append(out, m)
+		if exactReceiptCap {
+			receiptBytes += 1 + msgReceiptBytes
+		}
 		// Stop once the response reaches the byte budget: we only ever claim messages we
 		// return (no claim-then-truncate), so the un-claimed rest stays active for the next
 		// Receive, and a single legal batch can't materialize gigabytes (MQLITE-80).
@@ -487,7 +532,7 @@ func (e *Engine) claimUpToLiveTxFrom(ctx context.Context, tx *txn, q queueRow, m
 			return out, err
 		}
 		bytes += size
-		if bytes >= budget {
+		if bytes >= maxResponseBytes {
 			break
 		}
 	}

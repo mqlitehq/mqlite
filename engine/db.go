@@ -537,6 +537,21 @@ func (d *db) beforeRemoteAttempt(ctx context.Context, attempt int) error {
 		return err
 	}
 	if attempt > 0 {
+		if budget := remoteRetryBudgetFromContext(ctx); budget != nil {
+			wctx, cancel, berr := budget.waitCtx(ctx)
+			if berr != nil {
+				return berr
+			}
+			d.backoff(wctx, attempt)
+			cancel()
+			if err := checkCtx(ctx); err != nil {
+				return err
+			}
+			if budget.exhausted(0) {
+				return errRetryBudgetExhausted
+			}
+			return nil
+		}
 		d.backoff(ctx, attempt)
 	}
 	return checkCtx(ctx)

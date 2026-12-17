@@ -1613,7 +1613,7 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 			if probeEnd > len(unique) {
 				probeEnd = len(unique)
 			}
-			sizes, ok, perr := e.remoteProbeDeferredSizes(ctx, q.name, unique[pos:probeEnd])
+			sizes, ok, perr := e.remoteProbeDeferredSizes(chunkCtx, q.name, unique[pos:probeEnd])
 			if perr != nil {
 				if errors.Is(perr, ErrClosed) || errors.Is(perr, context.Canceled) || errors.Is(perr, context.DeadlineExceeded) {
 					if len(out) > 0 {
@@ -1621,6 +1621,13 @@ func (e *Engine) tryFastReceiveDeferredRemote(ctx context.Context, q queueRow, s
 						return live, true, perr
 					}
 					return nil, true, perr
+				}
+				// If a subsequent probe exhausted the remaining lease budget or
+				// transient contention while holding committed leases, return the
+				// already-committed live prefix cleanly rather than issuing
+				// additional unprobed writes.
+				if len(out) > 0 && errors.Is(perr, ErrUnavailable) {
+					break
 				}
 				// Non-fatal probe error: fall back to conservative per-item estimates.
 				probedSizes = nil

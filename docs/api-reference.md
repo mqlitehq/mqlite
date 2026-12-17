@@ -646,6 +646,11 @@ Browse without locking or settling (triage; recover a deferred seq).
   default 32, max 1000).
 - **Response** `PeekResponse`: `messages` ([Message], includes `state` +
   `dead_letter_reason`/`description`).
+- **Concurrency note**: `Peek` is a diagnostic browse operation. On remote
+  libSQL/Turso backends, large multi-message responses may paginate across
+  multiple read-only queries (`from_seq` progression with adaptive halving when
+  a provider rejects an oversized response); concurrent consumes and enqueues
+  between pages are not isolated to a single atomic point-in-time snapshot.
 
 ### Stats
 

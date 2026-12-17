@@ -2534,4 +2534,321 @@ func TestRemoteBatchResponseSizingAndCommittedPrefix(t *testing.T) {
 			t.Fatalf("after drain: st=%+v err=%v, want 0", st2, err)
 		}
 	})
+
+	t.Run("read_probe_slow_retry_budget_across_128_window", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		var clock atomic.Int64
+		clock.Store(20_000_000)
+		var mode, probes, busy atomic.Int64
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			isProbe := bytes.Contains(body, []byte("LENGTH(body)")) && bytes.Contains(body, []byte("AND id IN ("))
+			ph := mode.Load()
+			if ph > 0 && isProbe {
+				idx := probes.Add(1)
+				if (ph == 1 && idx == 2) || (ph == 2 && idx >= 2 && idx <= 7) {
+					busy.Add(1)
+					clock.Add(600)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"results":[{"type":"error","error":{"message":"database is locked","code":"SQLITE_BUSY"}},{"type":"ok","response":{"type":"close"}}]}`))
+					return
+				}
+			}
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.server.URL+r.URL.RequestURI(), bytes.NewReader(body))
+			req.Header = r.Header.Clone()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		defer proxy.Close()
+
+		e, err := Open(ctx, Options{
+			DB:                      "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0",
+			DisableBackground:       true,
+			PreserveUnexpiredLeases: true,
+			Now:                     clock.Load,
+			Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+
+		bodies := make([][]byte, 129)
+		for i := range bodies {
+			bodies[i] = []byte("ok")
+		}
+
+		// Single 600ms read-probe BUSY on window 2 recovers all 129/129 within half-lease.
+		if err := e.CreateQueue(ctx, "qronce", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		seqsOnce := seedDirect(t, f, "qronce", "deferred", 1, clock.Load(), bodies, "ro")
+		probes.Store(0)
+		busy.Store(0)
+		mode.Store(1)
+		gotOnce, err := e.ReceiveDeferred(ctx, "qronce", seqsOnce...)
+		mode.Store(0)
+		if err != nil || len(gotOnce) != 129 || busy.Load() != 1 {
+			t.Fatalf("read-probe once recovery: len=%d busy=%d err=%v, want 129/1/nil", len(gotOnce), busy.Load(), err)
+		}
+
+		// Repeated 600ms read-probe BUSY on window 2 MUST stop before half-lease (1500ms)
+		// and return the 128 live committed messages cleanly with 1 deferred and 0 DLQ.
+		if err := e.CreateQueue(ctx, "qrmany", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		seqsMany := seedDirect(t, f, "qrmany", "deferred", 1, clock.Load(), bodies, "rm")
+		probes.Store(0)
+		busy.Store(0)
+		mode.Store(2)
+		gotMany, err := e.ReceiveDeferred(ctx, "qrmany", seqsMany...)
+		mode.Store(0)
+		if err != nil || len(gotMany) != 128 {
+			t.Fatalf("read-probe budget: len=%d busy=%d err=%v, want 128 + nil", len(gotMany), busy.Load(), err)
+		}
+		if busy.Load() > 2 {
+			t.Fatalf("read-probe issued %d busy retries, expected <= 2 within half-lease", busy.Load())
+		}
+		nowAfter := clock.Load()
+		for _, m := range gotMany {
+			if m.LockedUntilMs <= nowAfter {
+				t.Fatalf("read-probe returned expired seq=%d until=%d now=%d", m.SeqNumber, m.LockedUntilMs, nowAfter)
+			}
+			if err := e.Complete(ctx, "qrmany", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rem, err := e.ReceiveDeferred(ctx, "qrmany", seqsMany[128])
+		if err != nil || len(rem) != 1 {
+			t.Fatalf("retry 129th deferred: len=%d err=%v", len(rem), err)
+		}
+		if err := e.Complete(ctx, "qrmany", rem[0].SeqNumber, rem[0].LockToken); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Stats(ctx, "qrmany")
+		if err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("read-probe final stats = %+v err=%v, want 0/0", st, err)
+		}
+	})
+
+	t.Run("writer_permit_queue_and_caller_cancel_budget", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+
+		// 1. Writer permit held past half-lease (1500ms) while chunk 1 waits:
+		// ReceiveDeferred stops at half-lease and returns chunk 0's 16 live messages.
+		if err := e.CreateQueue(ctx, "qperm", QueueConfig{LockDurationMs: 2000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		bodies := make([][]byte, 17)
+		for i := range bodies {
+			bodies[i] = []byte("p")
+		}
+		seqs := seedDirect(t, f, "qperm", "deferred", 1, e.now(), bodies, "pm")
+
+		// Queue a rival writer permit holder while chunk 0 is still in-flight so
+		// FIFO handoff immediately grants it the permit as soon as chunk 0 releases,
+		// forcing chunk 1 to wait in d.writer.acquire(wctx).
+		var chunkCalls atomic.Int64
+		chunk0InFlight := make(chan struct{})
+		releaseChunk0 := make(chan struct{})
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			isPick := bytes.Contains(body, []byte("state='deferred'")) && bytes.Contains(body, []byte("delivery_count=delivery_count+1"))
+			if isPick && chunkCalls.Add(1) == 1 {
+				close(chunk0InFlight)
+				<-releaseChunk0
+			}
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.server.URL+r.URL.RequestURI(), bytes.NewReader(body))
+			req.Header = r.Header.Clone()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		defer proxy.Close()
+
+		e2, err := Open(ctx, Options{
+			DB:                      "libsql://" + strings.TrimPrefix(proxy.URL, "http://") + "?tls=0",
+			DisableBackground:       true,
+			PreserveUnexpiredLeases: true,
+			Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e2.Close()
+
+		holderDone := make(chan struct{})
+		go func() {
+			defer close(holderDone)
+			<-chunk0InFlight
+			// Start acquiring while chunk 0 holds the permit, then let chunk 0 finish.
+			acqDone := make(chan func(), 1)
+			go func() {
+				rel, aerr := e2.db.writer.acquire(ctx)
+				if aerr == nil {
+					acqDone <- rel
+				} else {
+					acqDone <- nil
+				}
+			}()
+			time.Sleep(30 * time.Millisecond)
+			close(releaseChunk0)
+			rel := <-acqDone
+			time.Sleep(1500 * time.Millisecond)
+			if rel != nil {
+				rel()
+			}
+		}()
+
+		start := time.Now()
+		got, err := e2.ReceiveDeferred(ctx, "qperm", seqs...)
+		elapsed := time.Since(start)
+		<-holderDone
+		if err != nil || len(got) != 16 {
+			t.Fatalf("writer-permit queue budget: len=%d err=%v elapsed=%v, want 16 + nil", len(got), err, elapsed)
+		}
+		now := e2.now()
+		for _, m := range got {
+			if m.LockedUntilMs <= now {
+				t.Fatalf("writer-permit queue returned expired seq=%d", m.SeqNumber)
+			}
+			if err := e2.Complete(ctx, "qperm", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st, err := e2.Stats(ctx, "qperm")
+		if err != nil || st.Deferred != 1 || st.DeadLettered != 0 {
+			t.Fatalf("writer-permit queue stats=%+v err=%v, want deferred=1 dlq=0", st, err)
+		}
+
+		// 2. Caller cancellation while waiting on chunk 1 permit MUST return
+		// context.Canceled (never masked as ErrUnavailable).
+		if err := e2.CreateQueue(ctx, "qcancel", QueueConfig{LockDurationMs: 60_000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		seqsCancel := seedDirect(t, f, "qcancel", "deferred", 1, e2.now(), bodies, "cn")
+		chunkCalls.Store(0)
+		chunk0InFlight = make(chan struct{})
+		releaseChunk0 = make(chan struct{})
+		callCtx, callCancel := context.WithCancel(ctx)
+		cancelHolderDone := make(chan struct{})
+		go func() {
+			defer close(cancelHolderDone)
+			<-chunk0InFlight
+			acqDone := make(chan func(), 1)
+			go func() {
+				rel, aerr := e2.db.writer.acquire(ctx)
+				if aerr == nil {
+					acqDone <- rel
+				} else {
+					acqDone <- nil
+				}
+			}()
+			time.Sleep(30 * time.Millisecond)
+			close(releaseChunk0)
+			rel := <-acqDone
+			time.Sleep(80 * time.Millisecond)
+			callCancel()
+			time.Sleep(80 * time.Millisecond)
+			if rel != nil {
+				rel()
+			}
+		}()
+		gotCancel, cerr := e2.ReceiveDeferred(callCtx, "qcancel", seqsCancel...)
+		<-cancelHolderDone
+		if !errors.Is(cerr, context.Canceled) {
+			t.Fatalf("caller cancel during chunk 1 wait: len=%d err=%v, want context.Canceled", len(gotCancel), cerr)
+		}
+		if len(gotCancel) != 16 {
+			t.Fatalf("caller cancel committed prefix len=%d, want 16", len(gotCancel))
+		}
+		for _, m := range gotCancel {
+			if err := e2.Complete(ctx, "qcancel", m.SeqNumber, m.LockToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("receive_and_delete_attempt_escaped_metadata_savepoint_cap", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		f := newSQLiteHranaFixture(t)
+		e := f.openEngine(t, true)
+		if err := e.CreateQueue(ctx, "qmeta", QueueConfig{LockDurationMs: 3000, MaxDeliveryCount: 2}); err != nil {
+			t.Fatal(err)
+		}
+		escapedSubj := strings.Repeat("<", 144<<10)
+		for i := 0; i < 3; i++ {
+			subj := ""
+			if i == 2 {
+				subj = escapedSubj
+			}
+			if _, err := e.Send(ctx, "qmeta", OutMessage{
+				MessageID: fmt.Sprintf("meta-%02d", i),
+				Body:      bytes.Repeat([]byte{byte(i + 1)}, 1<<20),
+				Subject:   subj,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Exact JSON encoding of 2 x 1 MiB + (1 MiB + 144 KiB '<' -> 864 KiB escaped) exceeds 4.5 MB,
+		// so savepoint rollback MUST stop at 2 messages and leave msg #3 untouched active (dc=0).
+		got, err := e.Receive(ctx, "qmeta", ReceiveOptions{MaxMessages: 3, Mode: ReceiveAndDelete, AttemptID: "att-meta-1"})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("ReceiveAndDelete+Attempt(escaped-last): len=%d err=%v, want 2/nil", len(got), err)
+		}
+		var blob string
+		if err := f.db.QueryRowContext(ctx, `SELECT response FROM receive_attempts WHERE queue='qmeta' AND attempt_id='att-meta-1'`).Scan(&blob); err != nil {
+			t.Fatal(err)
+		}
+		if int64(len(blob)) > remoteDeleteAttemptMaxBlobBytes {
+			t.Fatalf("stored attempt blob=%d > cap %d", len(blob), remoteDeleteAttemptMaxBlobBytes)
+		}
+		st, err := e.Stats(ctx, "qmeta")
+		if err != nil || st.Active != 1 || st.Total != 1 {
+			t.Fatalf("after escaped-last cap: st=%+v err=%v, want active=1", st, err)
+		}
+		// Replay returns exact same 2 messages.
+		rep, err := e.Receive(ctx, "qmeta", ReceiveOptions{MaxMessages: 3, Mode: ReceiveAndDelete, AttemptID: "att-meta-1"})
+		if err != nil || len(rep) != 2 || rep[0].SeqNumber != got[0].SeqNumber || rep[1].SeqNumber != got[1].SeqNumber {
+			t.Fatalf("replay mismatch: len=%d err=%v", len(rep), err)
+		}
+		// Remaining 3rd message drains with DeliveryCount==1 and intact escaped Subject.
+		rem, err := e.Receive(ctx, "qmeta", ReceiveOptions{MaxMessages: 3, Mode: ReceiveAndDelete, AttemptID: "att-meta-2"})
+		if err != nil || len(rem) != 1 || rem[0].DeliveryCount != 1 || rem[0].Subject != escapedSubj {
+			t.Fatalf("drain 3rd message: len=%d err=%v", len(rem), err)
+		}
+		st2, err := e.Stats(ctx, "qmeta")
+		if err != nil || st2.Total != 0 {
+			t.Fatalf("final stats=%+v err=%v, want 0", st2, err)
+		}
+	})
 }
