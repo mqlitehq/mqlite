@@ -2,7 +2,6 @@
 """Negative controls for the actual multi-platform image publishing boundary."""
 import copy
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
 import importlib.util
 import io
 import json
@@ -23,7 +22,6 @@ SMOKE_SPEC = importlib.util.spec_from_file_location("release_smoke", ROOT / "tes
 release_smoke = importlib.util.module_from_spec(SMOKE_SPEC)
 SMOKE_SPEC.loader.exec_module(release_smoke)
 SHA = "1" * 40
-SCAN_DATE = date(2026, 9, 10)
 
 
 def build_info(arch):
@@ -31,7 +29,52 @@ def build_info(arch):
             "\tbuild\tGOOS=linux\n\tbuild\tGOARCH=" + arch + "\n\tbuild\tCGO_ENABLED=0\n")
 
 
-def fixture(path, arches=("amd64", "arm64"), mutate=None):
+def scratch_layer(arch="amd64", mutate_layer=None):
+    dirs = [
+        ("data", 0o755),
+        ("tmp", 0o1777),
+        ("etc", 0o755),
+        ("etc/ssl", 0o755),
+        ("etc/ssl/certs", 0o755),
+        ("usr", 0o755),
+        ("usr/local", 0o755),
+        ("usr/local/bin", 0o755),
+        ("usr/share", 0o755),
+        ("usr/share/zoneinfo", 0o755),
+        ("usr/share/zoneinfo/Etc", 0o755),
+        ("usr/share/licenses", 0o755),
+        ("usr/share/licenses/mqlite", 0o755),
+        ("usr/share/licenses/mqlite/libsql-client-go", 0o755),
+    ]
+    files = {
+        "usr/local/bin/mqlite": (b"mqlite-bin-" + arch.encode(), 0o755),
+        "etc/ssl/certs/ca-certificates.crt": (b"fixture-ca-cert\n", 0o644),
+        "usr/share/zoneinfo/UTC": (b"TZif2\n", 0o644),
+        "usr/share/licenses/mqlite/LICENSE": (b"MIT\n", 0o644),
+        "usr/share/licenses/mqlite/libsql-client-go/LICENSE": (b"MIT\n", 0o644),
+        "usr/share/licenses/mqlite/libsql-client-go/NOTICE": (b"NOTICE\n", 0o644),
+    }
+    extra = []
+    if mutate_layer:
+        mutate_layer(dirs, files, extra)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as layer:
+        for name, mode in dirs:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            info.mode = mode
+            layer.addfile(info)
+        for name, (content, mode) in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = mode
+            layer.addfile(info, io.BytesIO(content))
+        for info, data in extra:
+            layer.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buf.getvalue()
+
+
+def fixture(path, arches=("amd64", "arm64"), mutate=None, mutate_layer=None):
     files = {}
 
     def blob(value, media_type):
@@ -42,7 +85,9 @@ def fixture(path, arches=("amd64", "arm64"), mutate=None):
 
     manifests = []
     for arch in arches:
-        config = {"architecture": arch, "os": "linux", "rootfs": {"diff_ids": []}, "config": {"Labels": {
+        layer_raw = scratch_layer(arch, mutate_layer=mutate_layer)
+        config = {"architecture": arch, "os": "linux", "rootfs": {"diff_ids": ["sha256:" + candidate.digest(layer_raw)]},
+                  "config": {"Labels": {
             "org.opencontainers.image.source": candidate.SOURCE,
             "org.opencontainers.image.revision": SHA,
             "org.opencontainers.image.version": "0.3.0",
@@ -50,7 +95,7 @@ def fixture(path, arches=("amd64", "arm64"), mutate=None):
         if mutate:
             mutate(config)
         item = blob({"config": blob(config, "application/vnd.oci.image.config.v1+json"),
-                     "layers": [blob(b"layer content", "application/vnd.oci.image.layer.v1.tar")]},
+                     "layers": [blob(layer_raw, "application/vnd.oci.image.layer.v1.tar")]},
                     "application/vnd.oci.image.manifest.v1+json")
         item["platform"] = {"os": "linux", "architecture": arch}
         manifests.append(item)
@@ -105,13 +150,19 @@ class CandidateTests(unittest.TestCase):
             elif args[:1] == (str(output / "trivy"),):
                 arch = args[args.index("--platform") + 1].split("/")[1]
                 events["scans"].append(arch)
-                report = {"SchemaVersion": 2, "Metadata": {"OS": {"Family": "alpine", "Name": "3.24.1"},
-                          "ImageID": identity["images"][arch]["config_digest"],
-                          "ImageConfig": identity["images"][arch]["config"]},
-                          "Results": [{"Class": "os-pkgs", "Type": "alpine",
-                                       "Packages": [{"Name": "libssl3"}]}]}
+                report = {
+                    "SchemaVersion": 2,
+                    "ArtifactType": "container_image",
+                    "Metadata": {
+                        "ImageID": identity["images"][arch]["config_digest"],
+                        "DiffIDs": identity["images"][arch]["config"]["rootfs"]["diff_ids"],
+                        "ImageConfig": identity["images"][arch]["config"],
+                    },
+                }
                 if arch == failed_arch and failure in ("scan-command", "scan-report"):
-                    report["Results"][0]["Vulnerabilities"] = [{"Severity": "HIGH"}]
+                    report["Results"] = [{"Class": "os-pkgs", "Type": "alpine",
+                                          "Packages": [{"Name": "busybox"}],
+                                          "Vulnerabilities": [{"Severity": "HIGH"}]}]
                 Path(args[args.index("--output") + 1]).write_text(json.dumps(report))
                 if arch == failed_arch and failure == "scan-command":
                     raise subprocess.CalledProcessError(1, args)
@@ -159,9 +210,7 @@ class CandidateTests(unittest.TestCase):
 
         with patch.object(candidate.urllib.request, "urlopen", return_value=io.BytesIO(download_bytes)), \
                 patch.object(candidate, "TRIVY_SHA256", candidate.digest(download_bytes)), \
-                patch.object(candidate, "command", side_effect=run), patch("builtins.print"), \
-                patch.object(candidate, "datetime") as clock:
-            clock.now.return_value = datetime.combine(SCAN_DATE, datetime.min.time(), candidate.timezone.utc)
+                patch.object(candidate, "command", side_effect=run), patch("builtins.print"):
             yield identity, events
         self.assertFalse(containers, "binary extraction container was not cleaned up")
 
@@ -364,47 +413,115 @@ class CandidateTests(unittest.TestCase):
 
     def test_rehashed_graph_and_corrupted_blob_are_distinct_failures(self):
         raw = self.archive.read_bytes()
-        self.assertIn(b"layer content", raw)
-        self.archive.write_bytes(raw.replace(b"layer content", b"LAYER CONTENT"))
+        self.assertIn(b"mqlite-bin-amd64", raw)
+        self.archive.write_bytes(raw.replace(b"mqlite-bin-amd64", b"MQLITE-BIN-AMD64"))
         with self.assertRaisesRegex(RuntimeError, "blob size/digest"):
             candidate.inspect_archive(self.archive, "0.3.0", SHA)
 
+    def test_scratch_layer_allowlist_rejects_unexpected_or_missing_files(self):
+        def valid_zoneinfo_links(dirs, files, extra):
+            rel = tarfile.TarInfo("usr/share/zoneinfo/Etc/GMT")
+            rel.type = tarfile.SYMTYPE
+            rel.linkname = "../UTC"
+            abs_link = tarfile.TarInfo("usr/share/zoneinfo/GMT0")
+            abs_link.type = tarfile.SYMTYPE
+            abs_link.linkname = "/usr/share/zoneinfo/UTC"
+            extra.extend([(rel, None), (abs_link, None)])
+
+        candidate.check_scratch_layers([scratch_layer("amd64", mutate_layer=valid_zoneinfo_links)])
+
+        with self.assertRaisesRegex(RuntimeError, "no layers"):
+            candidate.check_scratch_layers([])
+
+        def add_file(path, data=b"x", mode=0o644):
+            return lambda dirs, files, extra: files.__setitem__(path, (data, mode))
+
+        def add_dir(path):
+            return lambda dirs, files, extra: dirs.append((path, 0o755))
+
+        def drop_file(path):
+            return lambda dirs, files, extra: files.pop(path)
+
+        def drop_dir(path):
+            return lambda dirs, files, extra: dirs.__setitem__(
+                slice(None), [(n, m) for n, m in dirs if n != path])
+
+        def add_link(path, target, link_type=tarfile.SYMTYPE):
+            def mutate(dirs, files, extra):
+                info = tarfile.TarInfo(path)
+                info.type = link_type
+                info.linkname = target
+                extra.append((info, None))
+            return mutate
+
+        def add_fifo(path):
+            def mutate(dirs, files, extra):
+                info = tarfile.TarInfo(path)
+                info.type = tarfile.FIFOTYPE
+                extra.append((info, None))
+            return mutate
+
+        cases = [
+            ("unexpected shell binary", add_file("bin/sh", b"#!/bin/sh", 0o755)),
+            ("unexpected apk db", add_file("lib/apk/db/installed", b"P:busybox\n")),
+            ("unexpected dir", add_dir("var")),
+            ("whiteout entry", add_file("usr/local/bin/.wh.mqlite", b"")),
+            ("path traversal", add_file("usr/../etc/passwd", b"root:x:0:0")),
+            ("absolute path", add_file("/etc/passwd", b"root:x:0:0")),
+            ("symlink outside zoneinfo", add_link("usr/local/bin/sh", "/usr/local/bin/mqlite")),
+            ("zoneinfo symlink escape", add_link("usr/share/zoneinfo/escape", "../../local/bin/mqlite")),
+            ("hardlink outside zoneinfo", add_link("usr/local/bin/other", "usr/local/bin/mqlite", tarfile.LNKTYPE)),
+            ("fifo entry", add_fifo("tmp/pipe")),
+            ("missing data dir", drop_dir("data")),
+            ("missing tmp dir", drop_dir("tmp")),
+            ("missing mqlite binary", drop_file("usr/local/bin/mqlite")),
+            ("missing ca certs", drop_file("etc/ssl/certs/ca-certificates.crt")),
+            ("missing zoneinfo UTC", drop_file("usr/share/zoneinfo/UTC")),
+            ("missing LICENSE", drop_file("usr/share/licenses/mqlite/LICENSE")),
+            ("missing libsql LICENSE", drop_file("usr/share/licenses/mqlite/libsql-client-go/LICENSE")),
+            ("missing libsql NOTICE", drop_file("usr/share/licenses/mqlite/libsql-client-go/NOTICE")),
+            ("empty ca certs", add_file("etc/ssl/certs/ca-certificates.crt", b"")),
+            ("non-executable mqlite", add_file("usr/local/bin/mqlite", b"mqlite-bin", 0o644)),
+        ]
+        for label, mutator in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(RuntimeError):
+                    candidate.check_scratch_layers([scratch_layer("amd64", mutate_layer=mutator)])
+
     def test_unknown_empty_wrong_platform_and_vulnerable_scans_fail_closed(self):
-        clean = {"SchemaVersion": 2, "Metadata": {"OS": {"Family": "alpine", "Name": "3.24.1"},
-                 "ImageID": "sha256:config", "ImageConfig": {"architecture": "arm64", "os": "linux"}},
-                 "Results": [{"Class": "os-pkgs", "Type": "alpine", "Packages": [{"Name": "libssl3"}]}]}
-        candidate.check_scan(clean, "arm64", "sha256:config", today=SCAN_DATE)
+        diff_ids = ["sha256:" + "a" * 64]
+        clean = {
+            "SchemaVersion": 2,
+            "ArtifactType": "container_image",
+            "Metadata": {
+                "ImageID": "sha256:config",
+                "DiffIDs": diff_ids,
+                "ImageConfig": {"architecture": "arm64", "os": "linux"},
+            },
+        }
+        candidate.check_scan(clean, "arm64", "sha256:config", diff_ids)
         mutations = [
             lambda r: r.update(SchemaVersion=1),
-            lambda r: r["Metadata"]["OS"].update(Family="unknown"),
-            lambda r: r["Metadata"]["OS"].update(Name=""),
-            lambda r: r["Metadata"]["OS"].update(Name="3.23.0"),
-            lambda r: r["Metadata"]["OS"].update(Name="3.25.0"),
-            lambda r: r["Metadata"]["OS"].update(EOSL=True),
+            lambda r: r.update(ArtifactType="filesystem"),
             lambda r: r["Metadata"].update(ImageID="sha256:other"),
+            lambda r: r["Metadata"].update(DiffIDs=["sha256:" + "b" * 64]),
+            lambda r: r["Metadata"].update(DiffIDs=[]),
             lambda r: r["Metadata"]["ImageConfig"].update(architecture="amd64"),
             lambda r: r["Metadata"]["ImageConfig"].update(os="windows"),
-            lambda r: r.update(Results=[]),
-            lambda r: r["Results"][0].update(Packages=[]),
-            lambda r: r["Results"][0].update(Class="lang-pkgs"),
-            lambda r: r["Results"][0].update(Type="other"),
+            lambda r: r["Metadata"].update(OS={"Family": "alpine", "Name": "3.24.1"}),
+            lambda r: r.update(Results=[{"Class": "os-pkgs", "Type": "alpine", "Packages": [{"Name": "busybox"}]}]),
+            lambda r: r.update(Results=[{"Class": "lang-pkgs", "Packages": [{"Name": "unexpected"}]}]),
         ]
         for severity in ("HIGH", "CRITICAL"):
             bad = copy.deepcopy(clean)
-            bad["Results"][0]["Vulnerabilities"] = [{"Severity": severity}]
+            bad["Results"] = [{"Vulnerabilities": [{"Severity": severity}]}]
             with self.assertRaises(RuntimeError):
-                candidate.check_scan(bad, "arm64", "sha256:config", today=SCAN_DATE)
+                candidate.check_scan(bad, "arm64", "sha256:config", diff_ids)
         for mutation in mutations:
             bad = copy.deepcopy(clean)
             mutation(bad)
             with self.assertRaises(RuntimeError):
-                candidate.check_scan(bad, "arm64", "sha256:config", today=SCAN_DATE)
-        candidate.check_scan(clean, "arm64", "sha256:config",
-                             today=candidate.ALPINE_END_OF_SUPPORT - timedelta(days=1))
-        for today in (candidate.ALPINE_END_OF_SUPPORT, candidate.ALPINE_END_OF_SUPPORT + timedelta(days=1)):
-            with self.subTest(today=today):
-                with self.assertRaisesRegex(RuntimeError, "no longer supported"):
-                    candidate.check_scan(clean, "arm64", "sha256:config", today=today)
+                candidate.check_scan(bad, "arm64", "sha256:config", diff_ids)
 
     def test_no_publish_after_missing_failed_or_changed_candidate(self):
         identity = candidate.inspect_archive(self.archive, "0.3.0", SHA)

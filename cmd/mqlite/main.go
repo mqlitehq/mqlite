@@ -38,6 +38,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -85,6 +86,8 @@ func main() {
 	switch cmd {
 	case "serve":
 		err = cmdServe(ctx, args)
+	case "healthcheck":
+		err = cmdHealthcheck(ctx, args)
 	case "delete-queue":
 		err = cmdDeleteQueue(ctx, args)
 	case "create-queue":
@@ -165,6 +168,7 @@ usage: mqlite <command> [flags]
 
  broker
   serve                     run the HTTP broker (embedded engine + Serve)
+  healthcheck               probe /healthz and exit 0 on HTTP 200 (for container healthchecks)
 
  resources & inspection
   create-queue <name>       create/update a queue
@@ -494,14 +498,31 @@ func cmdServe(ctx context.Context, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	// Validate auth config before opening the DB, so a misconfigured MQLITE_TOKENS fails
-	// fast without acquiring the single-writer lock.
-	tokens, authNote, err := resolveBrokerTokens(os.Getenv("MQLITE_TOKENS"))
+	// Validate auth config before opening the DB, so a misconfigured MQLITE_TOKENS
+	// (or MQLITE_TOKENS_FILE) fails fast without acquiring the single-writer lock.
+	rawTokens, tokensFromFile, err := resolveTokenEnvOrFile("MQLITE_TOKENS", "MQLITE_TOKENS_FILE")
 	if err != nil {
 		return err
 	}
-	monitorTokens, err := resolveMonitorTokens(os.Getenv("MQLITE_MONITOR_TOKENS"), tokens)
+	if tokensFromFile && strings.EqualFold(rawTokens, "off") {
+		return errors.New(`MQLITE_TOKENS_FILE must contain bearer tokens, not "off"; set MQLITE_TOKENS=off to disable auth`)
+	}
+	tokens, authNote, err := resolveBrokerTokens(rawTokens)
 	if err != nil {
+		if tokensFromFile {
+			return errors.New("MQLITE_TOKENS_FILE contains no usable token")
+		}
+		return err
+	}
+	rawMonitorTokens, monitorFromFile, err := resolveTokenEnvOrFile("MQLITE_MONITOR_TOKENS", "MQLITE_MONITOR_TOKENS_FILE")
+	if err != nil {
+		return err
+	}
+	monitorTokens, err := resolveMonitorTokens(rawMonitorTokens, tokens)
+	if err != nil {
+		if monitorFromFile {
+			return fmt.Errorf("MQLITE_MONITOR_TOKENS_FILE: %w", err)
+		}
 		return err
 	}
 	if metricsEnabled && tokens == "" {
@@ -570,7 +591,11 @@ func cmdServe(ctx context.Context, args []string) (retErr error) {
 	case strings.Contains(authNote, "generated"):
 		lg.Info("auth enabled — generated a token (set MQLITE_TOKENS to use your own, or =off to disable)", "token", tokens)
 	default:
-		lg.Info("auth enabled — tokens from MQLITE_TOKENS")
+		if tokensFromFile {
+			lg.Info("auth enabled — tokens from MQLITE_TOKENS_FILE")
+		} else {
+			lg.Info("auth enabled — tokens from MQLITE_TOKENS")
+		}
 	}
 	corsPolicy := corsOrigin
 	if corsPolicy == "" {
@@ -701,6 +726,117 @@ func serveLogger() *charmlog.Logger {
 		ReportTimestamp: true,
 		TimeFormat:      "15:04:05.000", // millisecond precision — RPCs are sub-ms apart
 	})
+}
+
+const maxTokenFileBytes = 1 << 20
+
+// resolveTokenEnvOrFile loads a broker token list from either an environment variable or
+// its *_FILE companion (for Docker/Kubernetes mounted secret files without a shell wrapper).
+// Setting both fails closed; a blank path, unreadable file, directory, oversized file, or
+// empty file is rejected instead of silently falling back to generated or disabled auth.
+func resolveTokenEnvOrFile(envName, fileEnvName string) (string, bool, error) {
+	rawEnv, envSet := os.LookupEnv(envName)
+	rawFile, fileSet := os.LookupEnv(fileEnvName)
+	if !fileSet {
+		return rawEnv, false, nil
+	}
+	if envSet && strings.TrimSpace(rawEnv) != "" {
+		return "", false, fmt.Errorf("set only one of %s or %s, not both", envName, fileEnvName)
+	}
+	path := strings.TrimSpace(rawFile)
+	if path == "" {
+		return "", false, fmt.Errorf("%s is blank; unset it or set a readable token file path", fileEnvName)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false, fmt.Errorf("read %s (%s): %w", fileEnvName, path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", false, fmt.Errorf("stat %s (%s): %w", fileEnvName, path, err)
+	}
+	if info.IsDir() {
+		return "", false, fmt.Errorf("read %s (%s): path is a directory", fileEnvName, path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	if err != nil {
+		return "", false, fmt.Errorf("read %s (%s): %w", fileEnvName, path, err)
+	}
+	if len(data) > maxTokenFileBytes {
+		return "", false, fmt.Errorf("read %s (%s): file exceeds %d bytes", fileEnvName, path, maxTokenFileBytes)
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return "", false, fmt.Errorf("%s (%s) is empty", fileEnvName, path)
+	}
+	return trimmed, true, nil
+}
+
+// defaultHealthcheckURL derives the local /healthz probe target from MQLITE_ADDR, mapping
+// wildcard bind hosts (:6754, 0.0.0.0:6754, [::]:6754) to 127.0.0.1 so container health
+// probes work out of the box without wget or curl.
+func defaultHealthcheckURL(envAddr string) string {
+	addr := strings.TrimSpace(envAddr)
+	if addr == "" {
+		addr = defaults.BrokerListenAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return "http://127.0.0.1:" + defaults.BrokerPort + "/healthz"
+	}
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz"
+}
+
+// cmdHealthcheck performs an unauthenticated GET against /healthz and exits 0 only on
+// HTTP 200. It lets minimal scratch containers declare native healthchecks with no OS tools.
+func cmdHealthcheck(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+	target := fs.String("url", "", "health endpoint URL (default from MQLITE_ADDR or http://127.0.0.1:"+defaults.BrokerPort+"/healthz)")
+	timeout := fs.Duration("timeout", 3*time.Second, "HTTP request timeout")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("usage: healthcheck [--url URL] [--timeout 3s]   (no positional arguments, got %q)",
+			strings.Join(fs.Args(), " "))
+	}
+	if *timeout <= 0 {
+		return errors.New("--timeout must be positive")
+	}
+	rawURL := strings.TrimSpace(*target)
+	if rawURL == "" {
+		rawURL = defaultHealthcheckURL(os.Getenv("MQLITE_ADDR"))
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid healthcheck --url %q: expected http(s)://host[:port]/path", rawURL)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout: *timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck %s returned HTTP %d", rawURL, resp.StatusCode)
+	}
+	fmt.Println("ok")
+	return nil
 }
 
 // resolveBrokerTokens decides the broker's accepted Bearer tokens from MQLITE_TOKENS,

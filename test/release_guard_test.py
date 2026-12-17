@@ -345,8 +345,8 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertEqual(hashlib.sha256((ROOT / ".github/workflows" / name).read_bytes()).hexdigest(), digest,
                                  "Review the entire release/CI contract, then update its golden")
-        self.assertEqual(hashlib.sha256((ROOT / "Dockerfile").read_bytes()).hexdigest(), "6c9cb73aacd1d9271185e1e3ebae4ca0d163ceb153eb11f7dcd40b4ecdfd3df8",
-                         "Review runtime APK upgrades, stage names, and artifact scans before updating the golden")
+        self.assertEqual(hashlib.sha256((ROOT / "Dockerfile").read_bytes()).hexdigest(), "f77f578d2dd25eca8edc710361ec13a91758fe2b153ccc3bc9744e81995e9ef6",
+                         "Review minimal scratch runtime layers, stage names, and artifact scans before updating the golden")
         self.assertEqual(hashlib.sha256((ROOT / ".goreleaser.yaml").read_bytes()).hexdigest(), "507dea7be5c09aef5260b60a393ddd50313fd5be2b82196275edb502d2c6d5a7",
                          "Review every release build target, flag, and binary scan hook before updating the golden")
 
@@ -354,7 +354,7 @@ class WorkflowContractTests(unittest.TestCase):
         # The scanner flags and promotion commands moved out of YAML; pin that
         # entire execution surface too, so bypasses require deliberate review.
         self.assertEqual(hashlib.sha256((ROOT / ".github/scripts/image_candidate.py").read_bytes()).hexdigest(),
-                         "fbd87cbd5648aafa5f075b43d4620304b027d87f92c312093818c35f2bebb34d", "Review the complete image gate before updating its golden")
+                         "6b949be485632abef6c1c4a2db4cc6faa2c04f2aa6f36277c025854662a98b5d", "Review the complete image gate before updating its golden")
 
     def test_shared_guard_is_the_only_publish_gate(self):
         for name in ("release.yml", "release-image.yml"):

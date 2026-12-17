@@ -95,6 +95,18 @@ The listen address may also come from **`MQLITE_ADDR`** (precedence: `--addr` >
 `MQLITE_ADDR` > `:6754`; a blank value is rejected). With auth disabled
 (`MQLITE_TOKENS=off`) the broker **refuses a non-loopback bind** unless
 `--insecure-allow-remote` is passed, and **`MQLITE_CORS` defaults to off**.
+Mounted secret files can be loaded directly via **`MQLITE_TOKENS_FILE`** and
+**`MQLITE_MONITOR_TOKENS_FILE`** (without a shell wrapper); setting both an
+environment variable and its `*_FILE` companion, or pointing at an empty or
+unreadable file, fails startup.
+
+### `healthcheck` — probe broker liveness
+```bash
+mqlite healthcheck [--url http://127.0.0.1:6754/healthz] [--timeout 3s]
+```
+Sends an unauthenticated `GET` to `/healthz` (default derived from `MQLITE_ADDR`
+or `http://127.0.0.1:6754/healthz`) and exits `0` only on HTTP `200`, allowing
+minimal `FROM scratch` container healthchecks with no external tools.
 
 Serves the RPC API, the open `/` + `/healthz`, and — unless `MQLITE_UI=off` —
 the embedded admin console at `/ui`. With the console enabled, opening `/` in an

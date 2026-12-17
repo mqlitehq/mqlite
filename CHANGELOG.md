@@ -14,6 +14,17 @@ upgrade notes before replacing a broker.
 
 ### Build and operational tooling
 
+- Switch the container runtime stage (`Dockerfile`) to minimal `FROM scratch`
+  (shipping only the static pure-Go `mqlite` binary, TLS CA certificates, IANA
+  timezone data, licenses/notices, and writable `/data` + `/tmp` directories),
+  eliminating runtime OS/BusyBox attack surface and upstream mirror lag while
+  enforcing a strict OCI layer allowlist plus Trivy zero-OS/zero-CVE and
+  `govulncheck -mode=binary` gates across both `linux/amd64` and `linux/arm64`.
+- Add native secret-file loading (`MQLITE_TOKENS_FILE`,
+  `MQLITE_MONITOR_TOKENS_FILE`) to `mqlite serve` and a built-in
+  `mqlite healthcheck` subcommand so minimal `FROM scratch` container
+  deployments (including `ops/observability/compose.yaml`) need no `/bin/sh` or
+  `wget`.
 - Add optional link-time `internal/version.BuildVersion` override
   (`-ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=..."`)
   so unreleased demo or canary builds can report a distinct version across CLI,
@@ -42,21 +53,26 @@ upgrade notes before replacing a broker.
   renewals use 1-round-trip fast paths and coalesce concurrent callers into one
   Hrana pipeline. Empty `Receive` polls start with a read-only probe and take no
   write slot. Local SQLite semantics are unchanged apart from the wake fix below.
-- Fix: remote multi-chunk `ReceiveDeferred` now enforces a single unified
-  remaining-lease budget across subsequent chunks' read-only size probes,
-  retry backoff, SQL connection acquisition, writer-permit queuing, and
-  `SQLITE_BUSY` retries (stopping before the earliest committed chunk's
-  half-lease margin can be exhausted into dead-letter, without ever canceling
-  an in-flight write or masking caller cancellation) and truncates chunk sizing
-  at the 128-sequence probe window boundary so large payloads beyond index 128
-  are probed before claiming under the 32 MiB stop-after-crossing response budget.
-- Fix: remote `ReceiveAndDelete` (`AtMostOnce`) batches carrying an `AttemptID`
-  now measure the exact serialized `receive_attempts.response` JSON length
-  (including bodies, metadata, and JSON escaping) per candidate message inside
-  a transaction savepoint so batches stay below the 4.5 MB receipt cap (with
-  pre-commit rollback-and-shrink fallback if a provider enforces a smaller
-  single-value `SQLITE_MAX_LENGTH` limit), keeping unreturned messages active
-  and preserving identical lost-ACK replay.
+- Fix: remote multi-chunk `ReceiveDeferred` (including its per-item transaction
+  fallback after a pre-COMMIT chunk-0 rejection) now enforces a single unified
+  remaining-lease budget across subsequent read-only size probes, retry backoff,
+  SQL connection acquisition, writer-permit queuing, and `SQLITE_BUSY` retries
+  (stopping before the earliest committed lease's half-life margin can be
+  exhausted into dead-letter, without ever canceling an in-flight write or
+  masking caller cancellation ahead of safe retryable errors) and truncates
+  chunk sizing at the 128-sequence probe window boundary so large payloads
+  beyond index 128 are probed before claiming under the 32 MiB
+  stop-after-crossing response budget.
+- Fix: remote `ReceiveAndDelete` (`AtMostOnce`) transactions are bounded to at
+  most 16 messages per write transaction (avoiding long writer-permit holds and
+  eliminating per-item savepoint round trips), measure the exact serialized
+  `receive_attempts.response` JSON length before deletion (reverting only an
+  overflowing candidate without counting a spurious `delivered` event), shrink
+  strictly down to 1 only on proven pre-COMMIT receipt rejections (never
+  retrying COMMIT-time `ErrOutcomeUnknown`), and atomically chunk single legal
+  messages whose serialized receipt exceeds 4.5 MB into UTF-8-safe `<= 4 MB`
+  rows in `receive_attempts` with SHA-256 verification and unchanged `schemaVersion`
+  (`7`), preserving legacy receipt replay, TTL pruning, and forced queue cleanup.
 - Fix: remote `Peek` now uses read-only Hrana pipeline queries with adaptive
   page-size halving on `RESPONSE_TOO_LARGE` and `FromSeq` pagination up to
   `maxResponseBytes`, preventing `Peek(Max=16)` on large payloads from failing

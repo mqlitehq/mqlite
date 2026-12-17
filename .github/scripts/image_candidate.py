@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Verify both platforms of one OCI archive, then publish those same bytes."""
 import argparse
-from datetime import date, datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -19,9 +20,25 @@ PLATFORMS = ("amd64", "arm64")
 TRIVY_VERSION = "0.74.0"
 TRIVY_SHA256 = "2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a"
 SOURCE = "https://github.com/mqlitehq/mqlite"
-# Alpine 3.24 main support: https://alpinelinux.org/releases/ (reviewed 2026-09-10).
-# Trivy 0.74 can scan this branch but does not yet know its support deadline.
-ALPINE_END_OF_SUPPORT = date(2028, 6, 1)
+# Minimal scratch runtime allowlist: zero OS userland, shell, or package manager.
+SCRATCH_ALLOWED_DIRS = frozenset({
+    "", "data", "tmp",
+    "etc", "etc/ssl", "etc/ssl/certs",
+    "usr", "usr/local", "usr/local/bin",
+    "usr/share", "usr/share/zoneinfo",
+    "usr/share/licenses", "usr/share/licenses/mqlite",
+    "usr/share/licenses/mqlite/libsql-client-go",
+})
+SCRATCH_ALLOWED_FILES = frozenset({
+    "usr/local/bin/mqlite",
+    "etc/ssl/certs/ca-certificates.crt",
+    "usr/share/licenses/mqlite/LICENSE",
+    "usr/share/licenses/mqlite/libsql-client-go/LICENSE",
+    "usr/share/licenses/mqlite/libsql-client-go/NOTICE",
+})
+SCRATCH_REQUIRED_DIRS = frozenset({"data", "tmp"})
+SCRATCH_REQUIRED_FILES = frozenset(SCRATCH_ALLOWED_FILES | {"usr/share/zoneinfo/UTC"})
+SCRATCH_ZONEINFO_PREFIX = "usr/share/zoneinfo/"
 # Docker's older image-inspect APIs add these exact defaults to absent fields.
 # https://docs.docker.com/reference/api/engine/version-history/#v150-api-changes
 # https://docs.docker.com/reference/api/engine/version-history/#v152-api-changes
@@ -64,6 +81,64 @@ def command(*args, capture=False, log=None):
     return result.stdout if capture else None
 
 
+def normalize_tar_path(raw_name):
+    require(raw_name and not raw_name.startswith("/"), "absolute or empty path in OCI layer: " + repr(raw_name))
+    parts = [part for part in raw_name.split("/") if part not in ("", ".")]
+    require(all(part != ".." and not part.startswith(".wh.") for part in parts),
+            "unsafe path or whiteout in OCI layer: " + repr(raw_name))
+    return "/".join(parts)
+
+
+def check_scratch_layers(layer_blobs):
+    """Enforce the minimal scratch runtime allowlist across every OCI layer."""
+    require(layer_blobs, "OCI image has no layers")
+    seen_dirs = set()
+    seen_files = {}
+    for raw in layer_blobs:
+        try:
+            archive = tarfile.open(fileobj=io.BytesIO(raw), mode="r:*")
+        except tarfile.TarError as error:
+            raise RuntimeError("invalid OCI layer tar: " + str(error)) from None
+        with archive:
+            for member in archive.getmembers():
+                path = normalize_tar_path(member.name)
+                require(not member.isdev() and not member.isfifo(),
+                        "special file forbidden in scratch image: " + path)
+                in_zoneinfo = path.startswith(SCRATCH_ZONEINFO_PREFIX)
+                if member.isdir():
+                    require(path in SCRATCH_ALLOWED_DIRS or in_zoneinfo,
+                            "unexpected directory in scratch image: " + path)
+                    seen_dirs.add(path)
+                elif member.isreg():
+                    require(path in SCRATCH_ALLOWED_FILES or in_zoneinfo,
+                            "unexpected file in scratch image: " + path)
+                    seen_files[path] = (member.size, member.mode)
+                elif member.issym() or member.islnk():
+                    require(in_zoneinfo, "symlink/hardlink forbidden outside zoneinfo: " + path)
+                    if member.islnk():
+                        target = normalize_tar_path(member.linkname)
+                    else:
+                        link = member.linkname
+                        if link.startswith("/"):
+                            target = posixpath.normpath(link).lstrip("/")
+                        else:
+                            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), link))
+                    require(target.startswith(SCRATCH_ZONEINFO_PREFIX) and ".." not in target.split("/"),
+                            "zoneinfo link escapes zoneinfo root: " + path + " -> " + member.linkname)
+                    seen_files[path] = (1, member.mode)
+                else:
+                    raise RuntimeError("unsupported tar entry type in scratch image: " + path)
+    missing_dirs = sorted(SCRATCH_REQUIRED_DIRS - seen_dirs)
+    require(not missing_dirs, "scratch image missing required directories: " + ", ".join(missing_dirs))
+    missing_files = sorted(SCRATCH_REQUIRED_FILES - set(seen_files))
+    require(not missing_files, "scratch image missing required files: " + ", ".join(missing_files))
+    for path in SCRATCH_ALLOWED_FILES:
+        size, mode = seen_files[path]
+        require(size > 0, "scratch image required file is empty: " + path)
+        if path == "usr/local/bin/mqlite":
+            require(mode & 0o111 != 0, "mqlite binary is not executable")
+
+
 def inspect_archive(archive, version, revision):
     """Check the complete OCI graph and require exactly the two shipped platforms."""
     with tarfile.open(archive) as bundle:
@@ -95,8 +170,8 @@ def inspect_archive(archive, version, revision):
             for name, expected in (("source", SOURCE), ("version", version), ("revision", revision)):
                 require(labels.get("org.opencontainers.image." + name) == expected,
                         "OCI " + name + " mismatch")
-            for layer in manifest["layers"]:
-                blob(layer)
+            layer_blobs = [blob(layer) for layer in manifest["layers"]]
+            check_scratch_layers(layer_blobs)
             images[arch] = {"manifest_digest": descriptor["digest"],
                             "config_digest": manifest["config"]["digest"], "config": config}
         require(set(images) == set(PLATFORMS), "OCI platform inventory mismatch")
@@ -104,23 +179,21 @@ def inspect_archive(archive, version, revision):
                 "version": version, "revision": revision, "images": images}
 
 
-def check_scan(report, arch, config_digest, today=None):
+def check_scan(report, arch, config_digest, diff_ids):
     require(report.get("SchemaVersion") == 2, "unsupported vulnerability report")
+    require(report.get("ArtifactType") == "container_image", "unexpected vulnerability scan artifact type")
     metadata = report["Metadata"]
-    require(metadata["OS"]["Family"] == "alpine" and not metadata["OS"].get("EOSL", False),
-            "missing Alpine scan or end-of-life OS")
-    require(re.fullmatch(r"3\.24\.(0|[1-9][0-9]*)", metadata["OS"].get("Name", ""))
-            and (today or datetime.now(timezone.utc).date()) < ALPINE_END_OF_SUPPORT,
-            "runtime Alpine branch is unreviewed or no longer supported")
     require(metadata["ImageID"] == config_digest, "scan image config digest mismatch")
+    require(metadata.get("DiffIDs") == diff_ids, "scan layer diff_ids mismatch")
     require(metadata["ImageConfig"]["architecture"] == arch
             and metadata["ImageConfig"]["os"] == "linux", "scan platform mismatch")
-    results = report["Results"]
-    require(any(r.get("Class") == "os-pkgs" and r.get("Type") == "alpine"
-                and r.get("Packages") for r in results), "OS package inventory missing")
+    require(not metadata.get("OS"), "unexpected OS userland detected in minimal scratch image")
+    results = report.get("Results") or []
+    require(not any(r.get("Class") == "os-pkgs" or r.get("Packages") for r in results),
+            "unexpected OS package inventory in minimal scratch image")
     require(not any(v.get("Severity") in ("HIGH", "CRITICAL")
                     for r in results for v in (r.get("Vulnerabilities") or [])),
-            "HIGH/CRITICAL OS vulnerability")
+            "HIGH/CRITICAL vulnerability")
 
 
 def check_build_info(info, arch):
@@ -187,7 +260,12 @@ def verify(archive, output, version, revision):
                 "--scanners", "vuln", "--pkg-types", "os", "--severity", "HIGH,CRITICAL",
                 "--exit-code", "1", "--exit-on-eol", "1", "--list-all-pkgs",
                 "--skip-java-db-update", "--no-progress", "--format", "json", "--output", str(report_path))
-        check_scan(json.loads(report_path.read_text()), arch, identity["images"][arch]["config_digest"])
+        check_scan(
+            json.loads(report_path.read_text()),
+            arch,
+            identity["images"][arch]["config_digest"],
+            identity["images"][arch]["config"]["rootfs"]["diff_ids"],
+        )
         loaded = False
         try:
             command("docker", "load", "--input", str(exported))
@@ -220,7 +298,8 @@ def verify(archive, output, version, revision):
     marker = output / "verified.json.tmp"
     marker.write_text(json.dumps(identity, indent=2) + "\n")
     marker.replace(output / "verified.json")
-    print("PASS both platforms: OS scan, authenticated flow, persistent restart; " + identity["index_digest"])
+    print("PASS both platforms: minimal scratch layer audit, zero-OS Trivy scan, authenticated flow, persistent restart; "
+          + identity["index_digest"])
 
 
 def publish(archive, output, version, revision, tags):

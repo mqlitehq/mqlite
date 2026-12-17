@@ -411,6 +411,18 @@ func (b *remoteRetryBudget) exhausted(estimatedNextMs int64) bool {
 	return b.now()+estimatedNextMs >= b.stopAtMs
 }
 
+// checkExhausted prioritizes the caller's exact context error over the internal
+// retry lease budget so cancellation is never masked as ErrUnavailable.
+func (b *remoteRetryBudget) checkExhausted(parent context.Context, estimatedNextMs int64) error {
+	if err := checkCtx(parent); err != nil {
+		return err
+	}
+	if b.exhausted(estimatedNextMs) {
+		return errRetryBudgetExhausted
+	}
+	return nil
+}
+
 // waitCtx derives a deadline-bounded context for pre-execution waits and
 // side-effect-free read-only probes. Never pass this to an in-flight write.
 func (b *remoteRetryBudget) waitCtx(parent context.Context) (context.Context, context.CancelFunc, error) {
@@ -504,8 +516,8 @@ func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcqui
 		}
 		defer release()
 
-		if budget.exhausted(0) {
-			return false, false, errRetryBudgetExhausted
+		if berr := budget.checkExhausted(ctx, 0); berr != nil {
+			return false, false, berr
 		}
 
 		cctx, cancelConn, berr := budget.waitCtx(ctx)
@@ -524,11 +536,8 @@ func (d *db) remotePipelineWriteWithPermit(ctx context.Context, permit *preAcqui
 			handled = false
 			return false, false, nil
 		}
-		if ctxErr := checkCtx(ctx); ctxErr != nil {
-			return false, false, ctxErr
-		}
-		if budget.exhausted(0) {
-			return false, false, errRetryBudgetExhausted
+		if berr := budget.checkExhausted(ctx, 0); berr != nil {
+			return false, false, berr
 		}
 
 		// Always execute the in-flight HTTP write under the caller's original
@@ -586,8 +595,13 @@ func (d *db) remotePipelineRead(ctx context.Context, buildStmt func() libsqlcomp
 		lastAttemptMs int64
 	)
 	for i := 0; i < d.attempts(); i++ {
-		if i > 0 && budget.exhausted(lastAttemptMs) {
-			return libsqlcompat.PipelineStepResult{}, true, remoteRetryBudgetErr(lastRetryErr)
+		if i > 0 {
+			if berr := budget.checkExhausted(ctx, lastAttemptMs); berr != nil {
+				if errors.Is(berr, errRetryBudgetExhausted) {
+					return libsqlcompat.PipelineStepResult{}, true, remoteRetryBudgetErr(lastRetryErr)
+				}
+				return libsqlcompat.PipelineStepResult{}, true, berr
+			}
 		}
 		if err = d.beforeRemoteAttempt(ctx, i); err != nil {
 			if errors.Is(err, errRetryBudgetExhausted) {
@@ -595,8 +609,13 @@ func (d *db) remotePipelineRead(ctx context.Context, buildStmt func() libsqlcomp
 			}
 			return libsqlcompat.PipelineStepResult{}, true, err
 		}
-		if i > 0 && budget.exhausted(lastAttemptMs) {
-			return libsqlcompat.PipelineStepResult{}, true, remoteRetryBudgetErr(lastRetryErr)
+		if i > 0 {
+			if berr := budget.checkExhausted(ctx, lastAttemptMs); berr != nil {
+				if errors.Is(berr, errRetryBudgetExhausted) {
+					return libsqlcompat.PipelineStepResult{}, true, remoteRetryBudgetErr(lastRetryErr)
+				}
+				return libsqlcompat.PipelineStepResult{}, true, berr
+			}
 		}
 		var startMs int64
 		if budget != nil {
@@ -672,6 +691,9 @@ func (d *db) remotePipelineRead(ctx context.Context, buildStmt func() libsqlcomp
 		}
 		if stepResults[0].Err != nil {
 			if d.retryable(stepResults[0].Err) {
+				if ctxErr := checkCtx(ctx); ctxErr != nil {
+					return libsqlcompat.PipelineStepResult{}, true, ctxErr
+				}
 				err = stepResults[0].Err
 				lastRetryErr = stepResults[0].Err
 				continue
@@ -694,8 +716,13 @@ func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, q
 		lastAttemptMs int64
 	)
 	for i := 0; i < d.attempts(); i++ {
-		if i > 0 && budget.exhausted(lastAttemptMs) {
-			return remoteRetryBudgetErr(lastRetryErr)
+		if i > 0 {
+			if berr := budget.checkExhausted(ctx, lastAttemptMs); berr != nil {
+				if errors.Is(berr, errRetryBudgetExhausted) {
+					return remoteRetryBudgetErr(lastRetryErr)
+				}
+				return berr
+			}
 		}
 		if err = d.beforeRemoteAttempt(ctx, i); err != nil {
 			if errors.Is(err, errRetryBudgetExhausted) {
@@ -703,8 +730,13 @@ func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, q
 			}
 			return err
 		}
-		if i > 0 && budget.exhausted(lastAttemptMs) {
-			return remoteRetryBudgetErr(lastRetryErr)
+		if i > 0 {
+			if berr := budget.checkExhausted(ctx, lastAttemptMs); berr != nil {
+				if errors.Is(berr, errRetryBudgetExhausted) {
+					return remoteRetryBudgetErr(lastRetryErr)
+				}
+				return berr
+			}
 		}
 		var startMs int64
 		if budget != nil {
@@ -732,6 +764,9 @@ func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, q
 		}
 		if !queried {
 			if d.retryableWrite(err) {
+				if ctxErr := checkCtx(ctx); ctxErr != nil {
+					return ctxErr
+				}
 				lastRetryErr = err
 				if i+1 < d.attempts() {
 					continue
@@ -754,25 +789,41 @@ func (d *db) retryRemoteReturning(ctx context.Context, attempt func() (issued, q
 // The permit covers exactly one transaction attempt, through driver Commit or
 // Rollback and SQL-lease return. The outer retry loop backs off without it.
 func (e *Engine) remoteTransactionAttempt(ctx context.Context, fn func(context.Context, *txn) error, readOnly bool) (ferr, cerr error, commitNotStarted bool, beginErr error) {
+	budget := remoteRetryBudgetFromContext(ctx)
 	if !readOnly {
-		release, err := e.db.writer.acquire(ctx)
+		wctx, cancelW, berr := budget.waitCtx(ctx)
+		if berr != nil {
+			return nil, nil, false, berr
+		}
+		release, err := e.db.writer.acquire(wctx)
+		cancelW()
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, budget.classifyWaitErr(ctx, err)
 		}
 		defer release()
 	}
+	if berr := budget.checkExhausted(ctx, 0); berr != nil {
+		return nil, nil, false, berr
+	}
 	observationEpoch := e.observationEpoch()
-	conn, err := e.db.sql.Conn(ctx)
+	cctx, cancelC, berr := budget.waitCtx(ctx)
+	if berr != nil {
+		return nil, nil, false, berr
+	}
+	conn, err := e.db.sql.Conn(cctx)
+	cancelC()
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, budget.classifyWaitErr(ctx, err)
 	}
 	// Cancellation can make database/sql's background rollback mark Tx done
 	// before the driver finishes. Rollback then returns ErrTxDone immediately;
 	// Conn.Close is the barrier that waits for the transaction's SQL lease.
 	defer conn.Close()
-	if err := checkCtx(ctx); err != nil {
-		return nil, nil, false, err
+	if berr := budget.checkExhausted(ctx, 0); berr != nil {
+		return nil, nil, false, berr
 	}
+	// BeginTx, fn, and Commit always use the caller's original ctx (never waitCtx)
+	// so an internal lease budget can never cancel an in-flight transaction or commit.
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, false, err

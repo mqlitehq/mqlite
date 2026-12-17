@@ -1466,7 +1466,7 @@ func TestListSubscriptionsLegacyAndPageJSON(t *testing.T) {
 func TestUsageListsAllCommands(t *testing.T) {
 	out, _ := captureStdout(t, func() error { usage(); return nil })
 	for _, cmd := range []string{
-		"serve", "create-queue", "delete-queue", "subscribe", "delete-subscription", "send", "schedule", "cancel", "receive",
+		"serve", "healthcheck", "create-queue", "delete-queue", "subscribe", "delete-subscription", "send", "schedule", "cancel", "receive",
 		"receive-deferred", "complete", "abandon", "reject", "defer", "renew", "peek",
 		"metrics", "status", "observe", "list", "list-subscriptions", "test-filter", "redrive",
 		"purge-dlq", "vacuum",
@@ -1493,6 +1493,7 @@ func TestExactArity(t *testing.T) {
 		args []string
 	}{
 		{"create-queue", cmdCreateQueue, []string{"q", "extra"}},
+		{"healthcheck", cmdHealthcheck, []string{"extra"}},
 		{"delete-queue", cmdDeleteQueue, []string{"q", "extra"}},
 		{"subscribe", cmdCreateSubscription, []string{"topic", "sub", "extra"}},
 		{"delete-subscription", cmdDeleteSubscription, []string{"topic", "sub", "extra"}},
@@ -3114,6 +3115,168 @@ func TestRedactKeepsLocalDatabaseLocation(t *testing.T) {
 	for _, dsn := range []string{":memory:", "file:./mq.db", "file:./mq.db?_pragma=journal_mode(WAL)", "/tmp/queue.db", "relative queue.db"} {
 		if got := redact(dsn); got != dsn {
 			t.Errorf("local DSN = %q, want unchanged %q", got, dsn)
+		}
+	}
+}
+
+func TestResolveTokenEnvOrFile(t *testing.T) {
+	dir := t.TempDir()
+	adminFile := filepath.Join(dir, "admin.token")
+	if err := os.WriteFile(adminFile, []byte("  mqk_admin_a, mqk_admin_b \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyFile := filepath.Join(dir, "empty.token")
+	if err := os.WriteFile(emptyFile, []byte(" \n\t "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offFile := filepath.Join(dir, "off.token")
+	if err := os.WriteFile(offFile, []byte("off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bigFile := filepath.Join(dir, "big.token")
+	if err := os.WriteFile(bigFile, bytes.Repeat([]byte("a"), maxTokenFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("reads trimmed file when env unset", func(t *testing.T) {
+		t.Setenv("MQLITE_TOKENS", "")
+		t.Setenv("MQLITE_TOKENS_FILE", adminFile)
+		val, fromFile, err := resolveTokenEnvOrFile("MQLITE_TOKENS", "MQLITE_TOKENS_FILE")
+		if err != nil || !fromFile || val != "mqk_admin_a, mqk_admin_b" {
+			t.Fatalf("got (%q, %v, %v), want file tokens", val, fromFile, err)
+		}
+		csv, _, err := resolveBrokerTokens(val)
+		if err != nil || csv != "mqk_admin_a,mqk_admin_b" {
+			t.Fatalf("resolveBrokerTokens = (%q, %v)", csv, err)
+		}
+	})
+
+	t.Run("rejects setting both env and file", func(t *testing.T) {
+		t.Setenv("MQLITE_TOKENS", "mqk_env")
+		t.Setenv("MQLITE_TOKENS_FILE", adminFile)
+		if _, _, err := resolveTokenEnvOrFile("MQLITE_TOKENS", "MQLITE_TOKENS_FILE"); err == nil {
+			t.Fatal("expected error when both MQLITE_TOKENS and MQLITE_TOKENS_FILE are set")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"blank path", "   "},
+		{"missing file", filepath.Join(dir, "does-not-exist")},
+		{"directory", dir},
+		{"empty file", emptyFile},
+		{"oversized file", bigFile},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			t.Setenv("MQLITE_TOKENS", "")
+			t.Setenv("MQLITE_TOKENS_FILE", tc.path)
+			if _, _, err := resolveTokenEnvOrFile("MQLITE_TOKENS", "MQLITE_TOKENS_FILE"); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("serve rejects off inside MQLITE_TOKENS_FILE", func(t *testing.T) {
+		t.Setenv("MQLITE_TOKENS", "")
+		t.Setenv("MQLITE_TOKENS_FILE", offFile)
+		t.Setenv("MQLITE_MONITOR_TOKENS", "")
+		t.Setenv("MQLITE_DB", "file:"+filepath.Join(dir, "off.db"))
+		err := cmdServe(context.Background(), []string{"--addr", "127.0.0.1:0"})
+		if err == nil || !strings.Contains(err.Error(), "MQLITE_TOKENS_FILE") {
+			t.Fatalf("serve error = %v, want MQLITE_TOKENS_FILE rejection", err)
+		}
+	})
+
+	t.Run("serve rejects monitor token file overlapping admin token file", func(t *testing.T) {
+		t.Setenv("MQLITE_TOKENS", "")
+		t.Setenv("MQLITE_TOKENS_FILE", adminFile)
+		t.Setenv("MQLITE_MONITOR_TOKENS", "")
+		t.Setenv("MQLITE_MONITOR_TOKENS_FILE", adminFile)
+		t.Setenv("MQLITE_DB", "file:"+filepath.Join(dir, "overlap.db"))
+		err := cmdServe(context.Background(), []string{"--addr", "127.0.0.1:0"})
+		if err == nil || !strings.Contains(err.Error(), "MQLITE_MONITOR_TOKENS_FILE") {
+			t.Fatalf("serve error = %v, want MQLITE_MONITOR_TOKENS_FILE rejection", err)
+		}
+	})
+}
+
+func TestDefaultHealthcheckURL(t *testing.T) {
+	for _, tc := range []struct {
+		env, want string
+	}{
+		{"", "http://127.0.0.1:6754/healthz"},
+		{":6754", "http://127.0.0.1:6754/healthz"},
+		{"0.0.0.0:7654", "http://127.0.0.1:7654/healthz"},
+		{"[::]:7654", "http://127.0.0.1:7654/healthz"},
+		{"127.0.0.1:9000", "http://127.0.0.1:9000/healthz"},
+		{"[::1]:9000", "http://[::1]:9000/healthz"},
+		{"invalid", "http://127.0.0.1:6754/healthz"},
+	} {
+		if got := defaultHealthcheckURL(tc.env); got != tc.want {
+			t.Errorf("defaultHealthcheckURL(%q) = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestHealthcheckCommand(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/healthz", http.StatusFound)
+			return
+		}
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		code := int(status.Load())
+		w.WriteHeader(code)
+		if code == http.StatusOK {
+			_, _ = w.Write([]byte("ok\n"))
+		}
+	}))
+	defer srv.Close()
+
+	out, err := captureStdout(t, func() error {
+		return cmdHealthcheck(context.Background(), []string{"--url", srv.URL + "/healthz", "--timeout", "2s"})
+	})
+	if err != nil || strings.TrimSpace(out) != "ok" {
+		t.Fatalf("healthy check = (%q, %v), want ok", out, err)
+	}
+
+	// Default URL derived from MQLITE_ADDR.
+	t.Setenv("MQLITE_ADDR", strings.TrimPrefix(srv.URL, "http://"))
+	if _, err := captureStdout(t, func() error {
+		return cmdHealthcheck(context.Background(), nil)
+	}); err != nil {
+		t.Fatalf("healthcheck via MQLITE_ADDR failed: %v", err)
+	}
+
+	// Non-200 status fails.
+	status.Store(http.StatusServiceUnavailable)
+	if err := cmdHealthcheck(context.Background(), []string{"--url", srv.URL + "/healthz"}); err == nil {
+		t.Fatal("expected error on HTTP 503")
+	}
+
+	// Redirect fails closed.
+	status.Store(http.StatusOK)
+	if err := cmdHealthcheck(context.Background(), []string{"--url", srv.URL + "/redirect"}); err == nil {
+		t.Fatal("expected error on redirect")
+	}
+
+	// Invalid arguments fail closed.
+	for _, args := range [][]string{
+		{"--timeout", "0s"},
+		{"--timeout", "-1s"},
+		{"--url", "ftp://127.0.0.1:6754/healthz"},
+		{"--url", "not-a-url"},
+		{"extra"},
+	} {
+		if err := cmdHealthcheck(context.Background(), args); err == nil {
+			t.Errorf("healthcheck %v expected error", args)
 		}
 	}
 }
