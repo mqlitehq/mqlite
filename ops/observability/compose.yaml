@@ -9,10 +9,11 @@ services:
       platforms: [linux/amd64]
     user: "${OBS_UID:?Run python3 init.py}:${OBS_GID:?Run python3 init.py}"
     restart: unless-stopped
-    entrypoint: [/bin/sh, /etc/mqlite/start.sh]
     environment:
       MQLITE_DB: file:/data/mq.db
       MQLITE_ADDR: :6754
+      MQLITE_TOKENS_FILE: /run/secrets/admin_token
+      MQLITE_MONITOR_TOKENS_FILE: /run/secrets/monitor_token
       # Opt in on the API port; publish this local demo on loopback only.
       MQLITE_METRICS: "on"
       MQLITE_UI: "1"
@@ -21,14 +22,13 @@ services:
       - "127.0.0.1:${MQLITE_OBS_PORT:-17654}:6754"
     volumes:
       - ${OBS_DATA_DIR:?Run python3 init.py}/mqlite:/data
-      - ./start-broker.sh:/etc/mqlite/start.sh:ro
     secrets:
       - admin_token
       - monitor_token
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:6754/healthz]
+      test: [CMD, mqlite, healthcheck]
       interval: 5s
       timeout: 3s
       retries: 12

@@ -14,6 +14,17 @@ upgrade notes before replacing a broker.
 
 ### Build and operational tooling
 
+- Switch the container runtime stage (`Dockerfile`) to minimal `FROM scratch`
+  (shipping only the static pure-Go `mqlite` binary, TLS CA certificates, IANA
+  timezone data, licenses/notices, and writable `/data` + `/tmp` directories),
+  eliminating runtime OS/BusyBox attack surface and upstream mirror lag while
+  enforcing a strict OCI layer allowlist plus Trivy zero-OS/zero-CVE and
+  `govulncheck -mode=binary` gates across both `linux/amd64` and `linux/arm64`.
+- Add native secret-file loading (`MQLITE_TOKENS_FILE`,
+  `MQLITE_MONITOR_TOKENS_FILE`) to `mqlite serve` and a built-in
+  `mqlite healthcheck` subcommand so minimal `FROM scratch` container
+  deployments (including `ops/observability/compose.yaml`) need no `/bin/sh` or
+  `wget`.
 - Add optional link-time `internal/version.BuildVersion` override
   (`-ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=..."`)
   so unreleased demo or canary builds can report a distinct version across CLI,
