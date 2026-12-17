@@ -3208,8 +3208,8 @@ func TestDefaultHealthcheckURL(t *testing.T) {
 	}{
 		{"", "http://127.0.0.1:6754/healthz"},
 		{":6754", "http://127.0.0.1:6754/healthz"},
-		{"0.0.0.0:8080", "http://127.0.0.1:8080/healthz"},
-		{"[::]:8080", "http://127.0.0.1:8080/healthz"},
+		{"0.0.0.0:7654", "http://127.0.0.1:7654/healthz"},
+		{"[::]:7654", "http://127.0.0.1:7654/healthz"},
 		{"127.0.0.1:9000", "http://127.0.0.1:9000/healthz"},
 		{"[::1]:9000", "http://[::1]:9000/healthz"},
 		{"invalid", "http://127.0.0.1:6754/healthz"},
