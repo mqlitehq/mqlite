@@ -1200,7 +1200,12 @@ func (e *Engine) inTxMode(ctx context.Context, fn func(context.Context, *txn) er
 			return cerr
 		})
 	}
-	var err error
+	budget := remoteRetryBudgetFromContext(ctx)
+	var (
+		err           error
+		lastRetryErr  error
+		lastAttemptMs int64
+	)
 	// Track the whole remote operation so Close waits for it and refuses new work.
 	// Each attempt takes write admission separately, after its cancellable backoff.
 	if !e.db.enter() {
@@ -1208,23 +1213,65 @@ func (e *Engine) inTxMode(ctx context.Context, fn func(context.Context, *txn) er
 	}
 	defer e.db.inFlight.Done()
 	for i := 0; i < e.db.attempts(); i++ {
+		if i > 0 {
+			if berr := budget.checkExhausted(ctx, lastAttemptMs); berr != nil {
+				if errors.Is(berr, errRetryBudgetExhausted) {
+					return remoteRetryBudgetErr(lastRetryErr)
+				}
+				return berr
+			}
+		}
 		if err = e.db.beforeRemoteAttempt(ctx, i); err != nil {
+			if errors.Is(err, errRetryBudgetExhausted) {
+				return remoteRetryBudgetErr(lastRetryErr)
+			}
 			return err
+		}
+		if i > 0 {
+			if berr := budget.checkExhausted(ctx, lastAttemptMs); berr != nil {
+				if errors.Is(berr, errRetryBudgetExhausted) {
+					return remoteRetryBudgetErr(lastRetryErr)
+				}
+				return berr
+			}
 		}
 		if a, ok := ctx.Value(operationContextKey{}).(*storageAttempt); ok {
 			a.callbackRejected.Store(false)
 		}
+		var startMs int64
+		if budget != nil {
+			startMs = budget.now()
+		}
 		ferr, cerr, commitNotStarted, beginErr := e.remoteTransactionAttempt(ctx, fn, readOnly)
+		if budget != nil {
+			if dur := budget.now() - startMs; dur > 0 {
+				lastAttemptMs = dur
+			}
+		}
 		if beginErr != nil {
+			if errors.Is(beginErr, errRetryBudgetExhausted) {
+				return remoteRetryBudgetErr(lastRetryErr)
+			}
 			err = beginErr
 			if e.db.retryable(err) {
+				if ctxErr := checkCtx(ctx); ctxErr != nil {
+					return ctxErr
+				}
+				lastRetryErr = err
 				continue
 			}
 			return err
 		}
 		if ferr != nil {
+			if errors.Is(ferr, errRetryBudgetExhausted) {
+				return remoteRetryBudgetErr(lastRetryErr)
+			}
 			err = ferr
 			if e.db.retryable(err) {
+				if ctxErr := checkCtx(ctx); ctxErr != nil {
+					return ctxErr
+				}
+				lastRetryErr = err
 				continue
 			}
 			return err
@@ -1239,6 +1286,10 @@ func (e *Engine) inTxMode(ctx context.Context, fn func(context.Context, *txn) er
 				return err
 			}
 			if e.db.retryableWrite(err) {
+				if ctxErr := checkCtx(ctx); ctxErr != nil {
+					return ctxErr
+				}
+				lastRetryErr = err
 				if i+1 < e.db.attempts() {
 					continue // Only a proven pre-execution rejection authorizes replay.
 				}

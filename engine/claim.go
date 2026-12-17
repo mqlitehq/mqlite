@@ -882,22 +882,49 @@ func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int6
 			return msgs, rerr
 		}
 	}
-	var out []*Message
-	var bytes int64
+	var (
+		out               []*Message
+		bytes             int64
+		minUntil          int64
+		minLockDurationMs = q.lockDurationMs
+		lastItemMs        int64
+		remoteHTTP        = e.db.isRemoteHTTP()
+	)
 	for _, seq := range seqs {
+		itemCtx := ctx
+		if remoteHTTP && len(out) > 0 {
+			if ctxErr := checkCtx(ctx); ctxErr != nil {
+				live, _ := e.finalizeCommittedFreshPeekLock(queue, "", "", StateDeferred, out, false, 0)
+				return live, ctxErr
+			}
+			// Bound subsequent remote per-item fallback claims to the earliest
+			// committed lease's half-life so slow responses or permit/pool waits
+			// never expire earlier committed locks into DLQ before returning.
+			stopAt := minUntil - minLockDurationMs/2
+			if e.now()+lastItemMs >= stopAt {
+				break
+			}
+			itemCtx = withRemoteRetryBudget(ctx, e.now, stopAt)
+		}
 		token := randToken()
 		var (
 			m                                                          Message
 			groupID, messageID, correlationID, replyTo, subject, ctype sql.NullString
 			props                                                      sql.NullString
+			itemLockDurMs                                              = q.lockDurationMs
+			itemStartMs                                                int64
 		)
+		if remoteHTTP {
+			itemStartMs = e.now()
+		}
 		// Each item keeps its existing independent commit. Read the clock only after
 		// acquiring the writer, and again if a remote transaction must retry (MQLITE-108).
-		err := e.inTx(ctx, func(ctx context.Context, tx *txn) error {
+		err := e.inTx(itemCtx, func(ctx context.Context, tx *txn) error {
 			q, err := e.checkQueueLiveTx(ctx, tx, queue)
 			if err != nil {
 				return err
 			}
+			itemLockDurMs = q.lockDurationMs
 			now := e.now()
 			if err := queueLiveAt(q, now); err != nil {
 				return err
@@ -919,6 +946,11 @@ func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int6
 			}
 			return err
 		})
+		if remoteHTTP {
+			if dur := e.now() - itemStartMs; dur > 0 {
+				lastItemMs = dur
+			}
+		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
@@ -942,6 +974,12 @@ func (e *Engine) ReceiveDeferred(ctx context.Context, queue string, seqs ...int6
 		m.Subject = subject.String
 		m.ContentType = ctype.String
 		m.Properties = parseProps(props)
+		if len(out) == 0 || m.LockedUntilMs < minUntil {
+			minUntil = m.LockedUntilMs
+		}
+		if itemLockDurMs > 0 && (len(out) == 0 || itemLockDurMs < minLockDurationMs) {
+			minLockDurationMs = itemLockDurMs
+		}
 		out = append(out, &m)
 		size, err := responseMessageBytes(&m)
 		if err != nil {
