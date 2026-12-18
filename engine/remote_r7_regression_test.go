@@ -533,148 +533,159 @@ func TestRound7RemoteReceivePaths(t *testing.T) {
 	})
 
 	t.Run("receive_and_delete_single_oversized_chunked_receipt_utf8_cleanup_and_legacy", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
-		var clock atomic.Int64
-		clock.Store(1_700_000_000_000)
-
-		f := newSQLiteHranaFixture(t)
-		e, err := Open(ctx, Options{
-			DB:                f.dsn,
-			DisableBackground: true,
-			Now:               func() int64 { return clock.Load() },
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer e.Close()
-
-		cases := []struct {
-			name    string
-			maxReq  int
-			subject string
+		for _, mode := range []struct {
+			name         string
+			truncateText bool
 		}{
-			{name: "escaped_520k_max1", maxReq: 1, subject: strings.Repeat("<", 520<<10)},
-			{name: "escaped_600k_max1", maxReq: 1, subject: strings.Repeat("<", 600<<10)},
-			{name: "escaped_600k_max2", maxReq: 2, subject: strings.Repeat("<", 600<<10)},
-			// 1.3M 3-byte UTF-8 runes (~3.9 MB) + 1 MiB base64 body (~1.4 MB) -> > 5.3 MB; exercises UTF-8 chunk split.
-			{name: "utf8_multibyte_max1", maxReq: 1, subject: strings.Repeat("\u20ac", 1_300_000)},
-		}
+			{name: "ordinary_text", truncateText: false},
+			{name: "nul_truncated_text", truncateText: true},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
 
-		for _, tc := range cases {
-			q := "qchunk-" + tc.name
-			if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 3_000, MaxDeliveryCount: 2}); err != nil {
-				t.Fatal(err)
-			}
-			body0 := bytes.Repeat([]byte{0x42}, 1<<20)
-			seqs, err := e.Send(ctx, q,
-				OutMessage{MessageID: "big-0", Body: body0, Subject: tc.subject},
-				OutMessage{MessageID: "tail-1", Body: []byte("tail")},
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			opts := ReceiveOptions{MaxMessages: tc.maxReq, Mode: ReceiveAndDelete, AttemptID: "att-big"}
-			got, err := e.Receive(ctx, q, opts)
-			if err != nil || len(got) != 1 || got[0].SeqNumber != seqs[0] || got[0].Subject != tc.subject || !bytes.Equal(got[0].Body, body0) {
-				t.Fatalf("%s first receive: len=%d err=%v", tc.name, len(got), err)
-			}
-			// Every persisted receive_attempts.response cell must stay <= remoteDeleteAttemptMaxBlobBytes
-			// and valid UTF-8, while the tail message stays untouched active with delivery_count=0.
-			rows, err := f.db.QueryContext(ctx, `SELECT response FROM receive_attempts WHERE queue=?`, q)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var rowCount int
-			for rows.Next() {
-				var resp string
-				if err := rows.Scan(&resp); err != nil {
-					rows.Close()
+				var clock atomic.Int64
+				clock.Store(1_700_000_000_000)
+
+				f := newSQLiteHranaFixture(t)
+				f.truncateText.Store(mode.truncateText)
+				e, err := Open(ctx, Options{
+					DB:                f.dsn,
+					DisableBackground: true,
+					Now:               func() int64 { return clock.Load() },
+				})
+				if err != nil {
 					t.Fatal(err)
 				}
-				rowCount++
-				if int64(len(resp)) > remoteDeleteAttemptMaxBlobBytes {
-					rows.Close()
-					t.Fatalf("%s stored row bytes=%d > %d", tc.name, len(resp), remoteDeleteAttemptMaxBlobBytes)
+				defer e.Close()
+
+				cases := []struct {
+					name    string
+					maxReq  int
+					subject string
+				}{
+					{name: "escaped_520k_max1", maxReq: 1, subject: strings.Repeat("<", 520<<10)},
+					{name: "escaped_600k_max1", maxReq: 1, subject: strings.Repeat("<", 600<<10)},
+					{name: "escaped_600k_max2", maxReq: 2, subject: strings.Repeat("<", 600<<10)},
+					// 1.3M 3-byte UTF-8 runes (~3.9 MB) + 1 MiB base64 body (~1.4 MB) -> > 5.3 MB; exercises UTF-8 chunk split.
+					{name: "utf8_multibyte_max1", maxReq: 1, subject: strings.Repeat("\u20ac", 1_300_000)},
 				}
-				if !utf8.ValidString(resp) {
+
+				for _, tc := range cases {
+					q := "qchunk-" + tc.name
+					if err := e.CreateQueue(ctx, q, QueueConfig{LockDurationMs: 3_000, MaxDeliveryCount: 2}); err != nil {
+						t.Fatal(err)
+					}
+					body0 := bytes.Repeat([]byte{0x42}, 1<<20)
+					seqs, err := e.Send(ctx, q,
+						OutMessage{MessageID: "big-0", Body: body0, Subject: tc.subject},
+						OutMessage{MessageID: "tail-1", Body: []byte("tail")},
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					opts := ReceiveOptions{MaxMessages: tc.maxReq, Mode: ReceiveAndDelete, AttemptID: "att-big"}
+					got, err := e.Receive(ctx, q, opts)
+					if err != nil || len(got) != 1 || got[0].SeqNumber != seqs[0] || got[0].Subject != tc.subject || !bytes.Equal(got[0].Body, body0) {
+						t.Fatalf("%s first receive: len=%d err=%v", tc.name, len(got), err)
+					}
+					// Every persisted receive_attempts.response cell must stay <= remoteDeleteAttemptMaxBlobBytes
+					// and valid UTF-8, while the tail message stays untouched active with delivery_count=0.
+					rows, err := f.db.QueryContext(ctx, `SELECT response FROM receive_attempts WHERE queue=?`, q)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var rowCount int
+					for rows.Next() {
+						var resp string
+						if err := rows.Scan(&resp); err != nil {
+							rows.Close()
+							t.Fatal(err)
+						}
+						rowCount++
+						if int64(len(resp)) > remoteDeleteAttemptMaxBlobBytes {
+							rows.Close()
+							t.Fatalf("%s stored row bytes=%d > %d", tc.name, len(resp), remoteDeleteAttemptMaxBlobBytes)
+						}
+						if !utf8.ValidString(resp) {
+							rows.Close()
+							t.Fatalf("%s stored chunk is not valid UTF-8", tc.name)
+						}
+					}
 					rows.Close()
-					t.Fatalf("%s stored chunk is not valid UTF-8", tc.name)
+					if rowCount < 3 {
+						t.Fatalf("%s expected chunked manifest + >=2 chunk rows, got %d", tc.name, rowCount)
+					}
+
+					var tailActive, tailDC int
+					if err := f.db.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(delivery_count),0) FROM messages WHERE queue=? AND state='active'`, q).Scan(&tailActive, &tailDC); err != nil {
+						t.Fatal(err)
+					}
+					if tailActive != 1 || tailDC != 0 {
+						t.Fatalf("%s tail state: active=%d sumDC=%d, want 1/0", tc.name, tailActive, tailDC)
+					}
+
+					// Exact same-ID replay succeeds identically without touching tail.
+					rep, err := e.Receive(ctx, q, opts)
+					if err != nil || len(rep) != 1 || rep[0].SeqNumber != seqs[0] || rep[0].Subject != tc.subject || !bytes.Equal(rep[0].Body, body0) {
+						t.Fatalf("%s replay mismatch: len=%d err=%v", tc.name, len(rep), err)
+					}
+
+					// Tail drains cleanly under a new AttemptID.
+					tail, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: "att-tail"})
+					if err != nil || len(tail) != 1 || tail[0].SeqNumber != seqs[1] || tail[0].DeliveryCount != 1 {
+						t.Fatalf("%s tail drain: len=%d err=%v", tc.name, len(tail), err)
+					}
 				}
-			}
-			rows.Close()
-			if rowCount < 3 {
-				t.Fatalf("%s expected chunked manifest + >=2 chunk rows, got %d", tc.name, rowCount)
-			}
 
-			var tailActive, tailDC int
-			if err := f.db.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(delivery_count),0) FROM messages WHERE queue=? AND state='active'`, q).Scan(&tailActive, &tailDC); err != nil {
-				t.Fatal(err)
-			}
-			if tailActive != 1 || tailDC != 0 {
-				t.Fatalf("%s tail state: active=%d sumDC=%d, want 1/0", tc.name, tailActive, tailDC)
-			}
+				// Force-delete cleans up manifest + all chunk rows and retires queue metadata.
+				res, err := e.DeleteQueueWithOptions(ctx, "qchunk-escaped_600k_max1", DeleteOptions{Force: true})
+				if err != nil || !res.Deleted {
+					t.Fatalf("force delete chunked queue: res=%+v err=%v", res, err)
+				}
+				var remRows int
+				if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue='qchunk-escaped_600k_max1'`).Scan(&remRows); err != nil {
+					t.Fatal(err)
+				}
+				if remRows != 0 {
+					t.Fatalf("force delete left %d receive_attempts rows", remRows)
+				}
 
-			// Exact same-ID replay succeeds identically without touching tail.
-			rep, err := e.Receive(ctx, q, opts)
-			if err != nil || len(rep) != 1 || rep[0].SeqNumber != seqs[0] || rep[0].Subject != tc.subject || !bytes.Equal(rep[0].Body, body0) {
-				t.Fatalf("%s replay mismatch: len=%d err=%v", tc.name, len(rep), err)
-			}
+				// Corrupting a chunk fails cleanly with checksum mismatch rather than returning bad data.
+				if _, err := f.db.ExecContext(ctx,
+					`UPDATE receive_attempts SET response = response || 'X' WHERE queue='qchunk-escaped_520k_max1' AND attempt_id LIKE ?`,
+					receiveAttemptChunkPrefix+"%:0"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.Receive(ctx, "qchunk-escaped_520k_max1", ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: "att-big"}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+					t.Fatalf("corrupted chunk replay: err=%v, want checksum mismatch", err)
+				}
 
-			// Tail drains cleanly under a new AttemptID.
-			tail, err := e.Receive(ctx, q, ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: "att-tail"})
-			if err != nil || len(tail) != 1 || tail[0].SeqNumber != seqs[1] || tail[0].DeliveryCount != 1 {
-				t.Fatalf("%s tail drain: len=%d err=%v", tc.name, len(tail), err)
-			}
-		}
+				// Legacy single-row [...] record still replays cleanly alongside chunked format.
+				legacyJSON, err := json.Marshal([]*Message{{SeqNumber: 999, Body: []byte("legacy-ok"), DeliveryCount: 1}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.db.ExecContext(ctx,
+					`INSERT INTO receive_attempts(queue,attempt_id,response,created_at,expires_at) VALUES (?,?,?,?,?)`,
+					"qchunk-escaped_600k_max2", "legacy-att", string(legacyJSON), clock.Load(), clock.Load()+60_000); err != nil {
+					t.Fatal(err)
+				}
+				leg, err := e.Receive(ctx, "qchunk-escaped_600k_max2", ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: "legacy-att"})
+				if err != nil || len(leg) != 1 || string(leg[0].Body) != "legacy-ok" {
+					t.Fatalf("legacy replay: len=%d err=%v", len(leg), err)
+				}
 
-		// Force-delete cleans up manifest + all chunk rows and retires queue metadata.
-		res, err := e.DeleteQueueWithOptions(ctx, "qchunk-escaped_600k_max1", DeleteOptions{Force: true})
-		if err != nil || !res.Deleted {
-			t.Fatalf("force delete chunked queue: res=%+v err=%v", res, err)
-		}
-		var remRows int
-		if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue='qchunk-escaped_600k_max1'`).Scan(&remRows); err != nil {
-			t.Fatal(err)
-		}
-		if remRows != 0 {
-			t.Fatalf("force delete left %d receive_attempts rows", remRows)
-		}
-
-		// Corrupting a chunk fails cleanly with checksum mismatch rather than returning bad data.
-		if _, err := f.db.ExecContext(ctx,
-			`UPDATE receive_attempts SET response = response || 'X' WHERE queue='qchunk-escaped_520k_max1' AND attempt_id LIKE ?`,
-			receiveAttemptChunkPrefix+"%:0"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.Receive(ctx, "qchunk-escaped_520k_max1", ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: "att-big"}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
-			t.Fatalf("corrupted chunk replay: err=%v, want checksum mismatch", err)
-		}
-
-		// Legacy single-row [...] record still replays cleanly alongside chunked format.
-		legacyJSON, err := json.Marshal([]*Message{{SeqNumber: 999, Body: []byte("legacy-ok"), DeliveryCount: 1}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.db.ExecContext(ctx,
-			`INSERT INTO receive_attempts(queue,attempt_id,response,created_at,expires_at) VALUES (?,?,?,?,?)`,
-			"qchunk-escaped_600k_max2", "legacy-att", string(legacyJSON), clock.Load(), clock.Load()+60_000); err != nil {
-			t.Fatal(err)
-		}
-		leg, err := e.Receive(ctx, "qchunk-escaped_600k_max2", ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: "legacy-att"})
-		if err != nil || len(leg) != 1 || string(leg[0].Body) != "legacy-ok" {
-			t.Fatalf("legacy replay: len=%d err=%v", len(leg), err)
-		}
-
-		// TTL expiration prunes BOTH manifest AND all chunk rows cleanly.
-		clock.Add(recvAttemptTTLFloorMs + 60_000)
-		e.RunMaintenanceOnce(ctx)
-		if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue='qchunk-escaped_600k_max2'`).Scan(&remRows); err != nil {
-			t.Fatal(err)
-		}
-		if remRows != 0 {
-			t.Fatalf("TTL maintenance left %d receive_attempts rows", remRows)
+				// TTL expiration prunes BOTH manifest AND all chunk rows cleanly.
+				clock.Add(recvAttemptTTLFloorMs + 60_000)
+				e.RunMaintenanceOnce(ctx)
+				if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue='qchunk-escaped_600k_max2'`).Scan(&remRows); err != nil {
+					t.Fatal(err)
+				}
+				if remRows != 0 {
+					t.Fatalf("TTL maintenance left %d receive_attempts rows", remRows)
+				}
+			})
 		}
 	})
 

@@ -154,15 +154,19 @@ builds continue to use their default linker.
   a source scan on Linux alone does not cover Windows/macOS dependencies.
   Release builds remove DWARF data with `-w` but retain symbols: `-s` would make
   binary analysis fall back to conservative module-level matches.
-- **Container verification:** Docker builds scan the actual compiled binary with
-  `govulncheck -mode=binary` before copying it to the runtime image. CI and image
-  releases build one OCI archive containing `linux/amd64` and `linux/arm64`, then
-  scan both actual images' Alpine packages with the checksum-pinned Trivy tool
-  and its current database. Unknown/empty OS scans, end-of-life Alpine, or any
-  HIGH/CRITICAL finding fail. Alpine 3.24's reviewed support deadline is also
-  enforced because the pinned scanner's built-in EOL table predates that branch.
-  Both images run the authenticated message and persistent-volume restart smoke
-  (`test/release_image_smoke.py`), with QEMU for
+- **Container verification:** Docker builds compile the static pure-Go binary
+  (`CGO_ENABLED=0`) in `golang:1.27-alpine3.24`, scan `/out/mqlite` with
+  `govulncheck -mode=binary`, and assemble a minimal `FROM scratch` runtime
+  image containing only the binary, TLS CA bundle, IANA tzdata, licenses/notices,
+  and writable `/data` and `/tmp` directories. CI and image releases build one
+  OCI archive containing `linux/amd64` and `linux/arm64`. `.github/scripts/image_candidate.py`
+  enforces a strict minimal `scratch` OCI layer allowlist, then runs the
+  checksum-pinned Trivy scanner (`--scanners vuln --pkg-types os --severity HIGH,CRITICAL`)
+  against each platform archive with a fresh vulnerability database — verifying
+  the exact `ImageID`, `DiffIDs`, and platform metadata, rejecting any detected
+  OS userland or OS package inventory, and failing on any HIGH/CRITICAL finding
+  without exclusions. Both images run the authenticated message and
+  persistent-volume restart smoke (`test/release_image_smoke.py`), with QEMU for
   arm64. Config digests and complete RootFS identities tie the scanned and running
   images to the original archive. Only after both pass does Skopeo publish that
   archive with `--all --preserve-digests`; no rebuild or intermediate image tag is

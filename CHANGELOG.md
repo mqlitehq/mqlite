@@ -18,13 +18,14 @@ upgrade notes before replacing a broker.
   (shipping only the static pure-Go `mqlite` binary, TLS CA certificates, IANA
   timezone data, licenses/notices, and writable `/data` + `/tmp` directories),
   eliminating runtime OS/BusyBox attack surface and upstream mirror lag while
-  enforcing a strict OCI layer allowlist plus Trivy zero-OS/zero-CVE and
-  `govulncheck -mode=binary` gates across both `linux/amd64` and `linux/arm64`.
+  enforcing a strict OCI layer allowlist plus Trivy OS-package checks (requiring
+  no OS userland/package inventory and failing on `HIGH`/`CRITICAL` findings)
+  and `govulncheck -mode=binary` across both `linux/amd64` and `linux/arm64`.
 - Add native secret-file loading (`MQLITE_TOKENS_FILE`,
   `MQLITE_MONITOR_TOKENS_FILE`) to `mqlite serve` and a built-in
-  `mqlite healthcheck` subcommand so minimal `FROM scratch` container
-  deployments (including `ops/observability/compose.yaml`) need no `/bin/sh` or
-  `wget`.
+  `mqlite healthcheck` subcommand, updating both root `docker-compose.yml` and
+  `ops/observability/compose.yaml` (removing `ops/observability/start-broker.sh`)
+  so minimal `FROM scratch` container deployments need no `/bin/sh` or `wget`.
 - Add optional link-time `internal/version.BuildVersion` override
   (`-ldflags "-X github.com/mqlitehq/mqlite/internal/version.BuildVersion=..."`)
   so unreleased demo or canary builds can report a distinct version across CLI,
@@ -63,16 +64,25 @@ upgrade notes before replacing a broker.
   chunk sizing at the 128-sequence probe window boundary so large payloads
   beyond index 128 are probed before claiming under the 32 MiB
   stop-after-crossing response budget.
-- Fix: remote `ReceiveAndDelete` (`AtMostOnce`) transactions are bounded to at
-  most 16 messages per write transaction (avoiding long writer-permit holds and
-  eliminating per-item savepoint round trips), measure the exact serialized
-  `receive_attempts.response` JSON length before deletion (reverting only an
-  overflowing candidate without counting a spurious `delivered` event), shrink
-  strictly down to 1 only on proven pre-COMMIT receipt rejections (never
-  retrying COMMIT-time `ErrOutcomeUnknown`), and atomically chunk single legal
-  messages whose serialized receipt exceeds 4.5 MB into UTF-8-safe `<= 4 MB`
-  rows in `receive_attempts` with SHA-256 verification and unchanged `schemaVersion`
-  (`7`), preserving legacy receipt replay, TTL pruning, and forced queue cleanup.
+- Fix: interactive `ReceiveAndDelete` (`AtMostOnce`) transactions on remote
+  HTTP/libSQL stores (`isRemoteHTTP()`) are bounded to at most 16 messages per
+  write transaction (avoiding long writer-permit holds and eliminating per-item
+  savepoint round trips; callers must handle valid short batches), measure the
+  exact serialized `receive_attempts.response` JSON length before deletion
+  (reverting only an overflowing candidate without counting a spurious
+  `delivered` event), shrink strictly down to 1 only on proven pre-COMMIT
+  receipt rejections (never retrying COMMIT-time `ErrOutcomeUnknown`), and
+  atomically chunk any `ReceiveAndDelete + AttemptID` receipt whose full
+  serialized JSON exceeds `4,500,000` bytes (including multi-message local
+  batches and oversized single remote messages) into UTF-8-safe `<= 4 MB` rows
+  in `receive_attempts` read via `SELECT CAST(response AS BLOB)` (preserving the
+  leading NUL prefix on remote Hrana servers that truncate `TEXT` at NUL) with
+  SHA-256 verification and unchanged `schemaVersion` (`7`), preserving legacy
+  receipt replay, TTL pruning, and forced queue cleanup. **Rollback note:**
+  although `schemaVersion` stays `7`, older `v0.4.3` binaries cannot decode
+  chunked receipt manifests (`invalid response`); see
+  `docs/operations.md#upgrade-and-rollback` to pause new chunked receives and
+  reconcile ambiguous `AttemptID`s on the new broker before downgrading.
 - Fix: remote `Peek` now uses read-only Hrana pipeline queries with adaptive
   page-size halving on `RESPONSE_TOO_LARGE` and `FromSeq` pagination up to
   `maxResponseBytes`, preventing `Peek(Max=16)` on large payloads from failing

@@ -25,7 +25,7 @@ services:
     volumes:
       - mqlite-data:/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:6754/healthz"]
+      test: ["CMD", "mqlite", "healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 3

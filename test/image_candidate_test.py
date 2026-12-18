@@ -564,6 +564,18 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "published index digest mismatch"):
                     candidate.publish(self.archive, self.output, version, SHA, ",".join(tags))
 
+    def test_compose_files_use_native_healthcheck_for_scratch_broker(self):
+        # The runtime image is FROM scratch (no sh, wget, or curl). Keep every
+        # shipped Compose broker service aligned on native `mqlite healthcheck`.
+        for rel in ("docker-compose.yml", "ops/observability/compose.yaml"):
+            text = (ROOT / rel).read_text()
+            self.assertIn("mqlite", text)
+            self.assertRegex(text, r'test:\s*\["?CMD"?,\s*"?mqlite"?,\s*"?healthcheck"?\]',
+                             rel + " broker healthcheck must use native `mqlite healthcheck`")
+            broker_block = text.split("\n  prometheus:", 1)[0]
+            self.assertNotIn("wget", broker_block, rel + " broker service must not invoke wget")
+            self.assertNotIn("/bin/sh", broker_block, rel + " broker service must not invoke /bin/sh")
+
 
 if __name__ == "__main__":
     unittest.main()
