@@ -1582,8 +1582,8 @@ func TestTursoReceiveAndDeleteChunkedReceiptReplay(t *testing.T) {
 			!bytes.Equal(first[0].Body, body0) || first[0].Subject != subj0 {
 			t.Fatalf("first ReceiveAndDelete mismatch: len=%d", len(first))
 		}
-		// Simulate caller losing the first successful response.
-		first = nil
+		// Discard the first successful response on the caller side to exercise same-ID replay.
+		_ = first
 
 		var attemptRows int
 		var maxChunkBytes int64
