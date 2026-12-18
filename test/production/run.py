@@ -138,6 +138,41 @@ def verify_runner(out, expected_status, duration_seconds, provenance, supervised
     return runner
 
 
+def parse_cgroup_memory_sample(raw, expected_cid, expected_memory_max):
+    """Parse target container cgroup v2 memory.stat, PID-1/CID/limit binding, and VM df."""
+    require(bool(re.fullmatch(r"[0-9a-f]{64}", expected_cid)), "invalid expected broker container ID")
+    require(isinstance(expected_memory_max, int) and expected_memory_max > 0, "invalid expected memory.max")
+    sections = {}
+    current = None
+    for line in raw.splitlines():
+        if line.startswith("===") and line.endswith("===") and len(line) > 6:
+            current = line[3:-3]
+            sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+    for key in ("DIR", "PROCS", "MAX", "MEM", "DF"):
+        require(key in sections and sections[key], "missing cgroup sample section: " + key)
+    cgroup_dir = sections["DIR"][0].strip()
+    require(expected_cid in cgroup_dir, "sampled cgroup directory does not match broker container ID")
+    pids = {ln.strip() for ln in sections["PROCS"] if ln.strip()}
+    require("1" in pids, "broker PID 1 not found in sampled cgroup.procs")
+    mem_max = int(sections["MAX"][0].strip())
+    require(mem_max == expected_memory_max, "sampled cgroup memory.max does not match broker limit")
+    memory = {}
+    for ln in sections["MEM"]:
+        parts = ln.split()
+        if len(parts) == 2:
+            memory[parts[0]] = int(parts[1])
+    require("anon" in memory and "file" in memory and memory["anon"] >= 0 and memory["file"] >= 0,
+            "missing anon/file counters in broker cgroup memory.stat")
+    df_lines = [ln for ln in sections["DF"] if ln.strip()]
+    require(len(df_lines) >= 2, "incomplete df output for VM filesystem")
+    free_kib = int(df_lines[-1].split()[3])
+    require(free_kib >= 0, "negative VM free space sample")
+    return {"anonymous_bytes": memory["anon"], "file_cache_bytes": memory["file"],
+            "vm_free_bytes": free_kib * 1024, "cgroup_dir": cgroup_dir}
+
+
 def execute(args, out):
     def docker(*parts, timeout=45, required=True, env=None):
         result = subprocess.run([args.docker, *map(str, parts)], text=True,
@@ -199,14 +234,48 @@ def execute(args, out):
         raw = json.loads(docker("inspect", names[role]).stdout)[0]
         state = raw["State"]
         # Keep only non-secret runtime state, never Config.Env.
-        return {"state": state, "restart_count": raw["RestartCount"]}
+        return {"id": raw["Id"], "state": state, "restart_count": raw["RestartCount"]}
 
     def collect(role):
+        data = out / ("broker-data" if role == "broker" else "outbox-data")
+        size = tree_size(data)
+        if role == "broker":
+            # Broker uses minimal FROM scratch (no cat/df/sh). Sample its exact cgroup
+            # from an unprivileged read-only helper sharing only the broker's PID namespace
+            # (--pid=container:<broker>), binding CID, PID 1 in cgroup.procs, and 512 MiB memory.max.
+            info = inspect("broker")
+            cid = info["id"]
+            require(info["state"].get("Running") and re.fullmatch(r"[0-9a-f]{64}", cid),
+                    "broker is not running with a verifiable container ID")
+            script = (
+                'set -eu; '
+                'found=""; count=0; '
+                'for d in $(find /sys/fs/cgroup -maxdepth 5 -type d -name "*$TARGET_CID*" 2>/dev/null); do '
+                '  if [ -f "$d/memory.stat" ] && [ -f "$d/cgroup.procs" ] && [ -f "$d/memory.max" ]; then '
+                '    found="$d"; count=$((count + 1)); '
+                '  fi; '
+                'done; '
+                '[ "$count" -eq 1 ] || { echo "cgroup_count=$count" >&2; exit 1; }; '
+                'dir="$found"; '
+                'echo "===DIR==="; printf "%s\\n" "$dir"; '
+                'echo "===PROCS==="; cat "$dir/cgroup.procs"; '
+                'echo "===MAX==="; cat "$dir/memory.max"; '
+                'echo "===MEM==="; cat "$dir/memory.stat"; '
+                'echo "===DF==="; df -Pk /'
+            )
+            raw = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
+                         "--cgroupns=host", "--pid", "container:" + names["broker"],
+                         "--network", "none", "--read-only",
+                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                         "--entrypoint", "sh", "--env", "TARGET_CID=" + cid,
+                         images["runner"]["id"], "-c", script).stdout
+            parsed = parse_cgroup_memory_sample(raw, cid, 512 * MIB)
+            return {"anonymous_bytes": parsed["anonymous_bytes"],
+                    "file_cache_bytes": parsed["file_cache_bytes"],
+                    "data_directory_bytes": size, "vm_free_bytes": parsed["vm_free_bytes"]}
         mem = docker("exec", names[role], "cat", "/sys/fs/cgroup/memory.stat").stdout
         memory = {key: int(value) for key, value in (ln.split() for ln in mem.splitlines())}
         free = int(docker("exec", names[role], "df", "-Pk", "/").stdout.splitlines()[-1].split()[3]) * 1024
-        data = out / ("broker-data" if role == "broker" else "outbox-data")
-        size = tree_size(data)
         return {"anonymous_bytes": memory["anon"], "file_cache_bytes": memory["file"],
                 "data_directory_bytes": size, "vm_free_bytes": free}
 
@@ -233,9 +302,16 @@ def execute(args, out):
             return json.loads(response.stdout) if response.returncode == 0 else {}
 
         def scrape_metrics():
-            metrics = docker("exec", "--env", "MQLITE_TOKEN", names["broker"], "sh", "-c",
+            # Broker is minimal FROM scratch; scrape over the isolated internal Docker
+            # network using an unprivileged read-only helper from the verified runner image.
+            metrics = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
+                             "--network", run_id, "--read-only",
+                             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                             "--entrypoint", "sh", "--env", "MQLITE_TOKEN",
+                             images["runner"]["id"], "-c",
                              'wget -q -O - --header "Authorization: Bearer $MQLITE_TOKEN" '
-                             'http://127.0.0.1:6754/metrics', env=dict(env, MQLITE_TOKEN=monitor_token)).stdout
+                             'http://broker:6754/metrics',
+                             env=dict(env, MQLITE_TOKEN=monitor_token)).stdout
             require("mqlite_rpc_duration_seconds_bucket" in metrics, "RPC histogram scrape missing")
             return metrics
 
@@ -253,9 +329,13 @@ def execute(args, out):
             # Enabling metrics on the API listener must never enable anonymous
             # scrapes. Test both missing and invalid credentials before load starts.
             for auth in ("", "invalid-" + monitor_token):
-                result = docker("exec", "--env", "MQLITE_TOKEN", names["broker"], "sh", "-c",
+                result = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
+                                "--network", run_id, "--read-only",
+                                "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                "--entrypoint", "sh", "--env", "MQLITE_TOKEN",
+                                images["runner"]["id"], "-c",
                                 'wget -S -O /dev/null --header "Authorization: Bearer $MQLITE_TOKEN" '
-                                'http://127.0.0.1:6754/metrics 2>&1 | grep -q " 401 "',
+                                'http://broker:6754/metrics 2>&1 | grep -q " 401 "',
                                 env=dict(env, MQLITE_TOKEN=auth), required=False)
                 require(result.returncode == 0, "metrics accepted missing or invalid credentials")
 
@@ -277,7 +357,13 @@ def execute(args, out):
         # otherwise a later scrape failure could be mistaken for a workload failure.
         wait_for_metrics()
         metadata["status_at_start"] = state
-        metadata["broker_binary_sha256"] = docker("exec", names["broker"], "sha256sum", "/usr/local/bin/mqlite").stdout.split()[0]
+        broker_bin = out / ".broker-mqlite.tmp"
+        try:
+            docker("cp", names["broker"] + ":/usr/local/bin/mqlite", str(broker_bin))
+            metadata["broker_binary_sha256"] = file_hash(broker_bin)
+        finally:
+            if broker_bin.exists():
+                broker_bin.unlink()
         metadata["runner_binary_sha256"] = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
                                                   "--network", "none", "--entrypoint", "sha256sum",
                                                   images["runner"]["id"], "/usr/local/bin/soak").stdout.split()[0]

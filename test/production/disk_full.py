@@ -59,6 +59,8 @@ class Drill:
         self.out.mkdir(parents=True, exist_ok=False)
         self.run_id = secrets.token_hex(12)
         self.container = "mqlite-disk-full-" + self.run_id
+        self.helper = self.container + "-helper"
+        self.volume = self.container + "-fault"
         self.queue = "disk-full-" + self.run_id
         self.token = "mqk_" + secrets.token_hex(32)
         self.env = dict(os.environ, MQLITE_TOKENS=self.token, MQLITE_TOKEN=self.token)
@@ -66,11 +68,15 @@ class Drill:
         self.endpoint = ""
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.live = False
+        self.helper_live = False
+        self.volume_live = False
+        self.broker_created = False
         self.broker_live = False
         self.log_offset = 0
         self.started = time.monotonic()
         self.result = {"status": "RUNNING", "started_at": now(), "run_id": self.run_id,
-                       "container": self.container, "synchronous": "FULL",
+                       "container": self.container, "helper_container": self.helper,
+                       "fault_volume": self.volume, "synchronous": "FULL",
                        "tmpfs_bytes": 64 * 1024 * 1024, "body_bytes": BODY_SIZE}
         atomic_json(self.out / "result.json", self.result)
 
@@ -91,7 +97,22 @@ class Drill:
         return result
 
     def shell(self, script, required=True):
-        return self.docker("exec", self.container, "sh", "-c", script, required=required)
+        # Run filesystem fault/snapshot commands in the isolated helper container
+        # sharing only the 64 MiB tmpfs volume; the candidate broker is FROM scratch.
+        return self.docker("exec", self.helper, "sh", "-c", script, required=required)
+
+    def docker_bytes(self, *args, input_bytes=None, required=True, timeout=30):
+        command = [self.args.docker, *args]
+        result = subprocess.run(command, capture_output=True, timeout=timeout,
+                                env=self.env, input=input_bytes)
+        stdout = result.stdout.decode("utf-8", errors="replace")
+        stderr = result.stderr.decode("utf-8", errors="replace")
+        self.record("commands.jsonl", {"argv": command, "returncode": result.returncode,
+                                      "stdout": stdout, "stderr": stderr,
+                                      "input_bytes": len(input_bytes) if input_bytes is not None else 0})
+        if required:
+            check(result.returncode == 0, "Docker command failed: " + stderr.strip())
+        return subprocess.CompletedProcess(command, result.returncode, stdout, stderr)
 
     def request(self, path, body=None, token=True):
         data = None if body is None else json.dumps(body).encode()
@@ -113,21 +134,25 @@ class Drill:
 
     def inspect(self):
         # Container inspection includes the ephemeral auth token; never persist it.
-        result = subprocess.run([self.args.docker, "inspect", self.container], capture_output=True,
-                                text=True, check=True, timeout=30, env=self.env)
-        info = json.loads(result.stdout)[0]
-        environment = dict(item.split("=", 1) for item in info["Config"]["Env"] if "=" in item)
+        result = subprocess.run([self.args.docker, "inspect", self.container, self.helper],
+                                capture_output=True, text=True, check=True, timeout=30, env=self.env)
+        broker_info, helper_info = json.loads(result.stdout)
+        environment = dict(item.split("=", 1) for item in broker_info["Config"]["Env"] if "=" in item)
         check(environment.get("MQLITE_SYNC") == "FULL", "container is not configured for FULL synchronous mode")
-        state = {"state": info["State"], "restart_count": info["RestartCount"],
-                 "image": info["Image"], "tmpfs": info["HostConfig"]["Tmpfs"]}
+        state = {"broker_state": broker_info["State"], "broker_restart_count": broker_info["RestartCount"],
+                 "image": broker_info["Image"], "state": helper_info["State"],
+                 "restart_count": helper_info["RestartCount"]}
         self.record("container.jsonl", state)
-        check(not state["state"]["OOMKilled"], "container was OOM-killed")
-        check(state["state"]["Running"], "holder container stopped unexpectedly")
-        check(state["restart_count"] == 0, "holder container was restarted (tmpfs proof lost)")
+        check(not broker_info["State"]["OOMKilled"], "broker container was OOM-killed")
+        check(not helper_info["State"]["OOMKilled"], "helper container was OOM-killed")
+        check(helper_info["State"]["Running"], "helper container stopped unexpectedly")
+        check(helper_info["RestartCount"] == 0, "helper container was restarted (tmpfs proof lost)")
         return state
 
     def logs(self, phase, allow_full=False):
-        text = self.shell("cat /tmp/broker.log").stdout
+        res = subprocess.run([self.args.docker, "logs", self.container], capture_output=True,
+                             text=True, check=True, timeout=30, env=self.env)
+        text = res.stdout + res.stderr
         delta = text[self.log_offset:]
         self.log_offset = len(text)
         (self.out / "broker.log").write_text(text, encoding="utf-8")
@@ -146,11 +171,25 @@ class Drill:
         check(all(allow_full and (FULL.search(line) or line in denied_sends) for line in errors),
               f"unexpected broker errors during {phase}: {errors}")
 
-    def start_broker(self):
-        self.docker("exec", "-d", self.container, "sh", "-c",
-                    "rm -f /tmp/broker.exit; mqlite serve --addr :6754 >>/tmp/broker.log 2>&1 & "
-                    "echo $! >/tmp/broker.pid; wait $!; echo $? >/tmp/broker.exit")
+    def start_broker(self, image_id=None):
+        if not self.broker_created:
+            check(bool(image_id), "image_id required on first broker start")
+            self.docker("run", "-d", "--platform", "linux/amd64", "--pull", "never", "--name", self.container,
+                        "--read-only", "--memory=256m", "--memory-swap=256m", "--cpus=1", "--pids-limit=64",
+                        "--mount", "type=volume,src=" + self.volume + ",dst=/fault",
+                        "--tmpfs", "/tmp:rw,nosuid,noexec,size=8388608", "--tmpfs", "/data:rw,size=1048576",
+                        "--publish", "127.0.0.1::6754", "--log-opt", "max-size=2m", "--log-opt", "max-file=2",
+                        "-e", "MQLITE_TOKENS", "-e", "MQLITE_SYNC=FULL", "-e", "MQLITE_DB=file:/fault/db/mq.db",
+                        "-e", "MQLITE_UI=off", image_id)
+            self.broker_created = True
+            self.live = True
+        else:
+            self.docker("start", self.container)
         self.broker_live = True
+        port = self.docker("port", self.container, "6754/tcp").stdout.strip()
+        check(re.fullmatch(r"127\.0\.0\.1:\d+", port), "published endpoint is not loopback")
+        self.endpoint = "http://" + port
+        self.result["endpoint"] = self.endpoint
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
@@ -175,17 +214,18 @@ class Drill:
 
     def stop_broker(self, signal="TERM"):
         check(signal in ("TERM", "KILL"), "invalid stop signal")
-        self.shell('kill -' + signal + ' "$(cat /tmp/broker.pid)"')
-        for _ in range(100):
-            ended = self.shell("test -f /tmp/broker.exit && cat /tmp/broker.exit", required=False)
-            if ended.returncode == 0:
-                code = int(ended.stdout.strip())
-                check(code == (137 if signal == "KILL" else 0), f"unexpected broker exit: {code}")
-                self.broker_live = False
-                self.record("processes.jsonl", {"signal": signal, "exit_code": code})
-                return
-            time.sleep(0.1)
-        raise RuntimeError("broker process did not stop")
+        if signal == "KILL":
+            self.docker("kill", "--signal", "KILL", self.container)
+            code = int(self.docker("wait", self.container).stdout.strip())
+        else:
+            self.docker("stop", "--time", "30", self.container)
+            info = json.loads(subprocess.run([self.args.docker, "inspect", self.container],
+                                             capture_output=True, text=True, check=True, timeout=30).stdout)[0]
+            check(not info["State"]["Running"], "broker still running after stop")
+            code = int(info["State"]["ExitCode"])
+        check(code == (137 if signal == "KILL" else 0), f"unexpected broker exit: {code}")
+        self.broker_live = False
+        self.record("processes.jsonl", {"signal": signal, "exit_code": code})
 
     def message(self, label):
         identity = self.run_id + "-" + label + "-" + secrets.token_hex(8)
@@ -233,10 +273,9 @@ class Drill:
         check(not self.broker_live, "cannot copy a live SQLite directory")
         directory = self.out / name
         directory.mkdir()
-        # Docker's archive/cp endpoint need not expose tmpfs mounts. Read the
-        # closed directory from inside the still-running holder instead.
+        # Read the closed tmpfs DB directory through the isolated helper container.
         archive_path = self.out / (name + ".tar")
-        command = [self.args.docker, "exec", self.container, "tar", "-C", "/fault/db", "-cf", "-", "."]
+        command = [self.args.docker, "exec", self.helper, "tar", "-C", "/fault/db", "-cf", "-", "."]
         with archive_path.open("xb") as stream:
             result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=30)
             stream.flush()
@@ -307,26 +346,29 @@ class Drill:
                            "revision": self.args.expected_revision}.items():
             check(labels.get("org.opencontainers.image." + key) == value, "OCI identity mismatch: " + key)
         self.result.update(image_id=image["Id"], image_labels=labels, image_digests=image.get("RepoDigests", []))
-        self.docker("run", "-d", "--platform", "linux/amd64", "--pull", "never", "--name", self.container,
-                    "--read-only", "--memory=256m", "--memory-swap=256m", "--cpus=1", "--pids-limit=64",
-                    "--tmpfs", "/fault:rw,nosuid,noexec,size=67108864",
-                    "--tmpfs", "/tmp:rw,nosuid,noexec,size=8388608", "--tmpfs", "/data:rw,size=1048576",
-                    "--publish", "127.0.0.1::6754", "--log-opt", "max-size=2m", "--log-opt", "max-file=2",
-                    "-e", "MQLITE_TOKENS", "-e", "MQLITE_SYNC=FULL", "-e", "MQLITE_DB=file:/fault/db/mq.db",
-                    "-e", "MQLITE_UI=off", "--entrypoint", "sh", image["Id"],
+        self.docker("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+                    "--opt", "o=size=67108864", self.volume)
+        self.volume_live = True
+        self.docker("run", "-d", "--platform", "linux/amd64", "--pull", "never", "--name", self.helper,
+                    "--read-only", "--network", "none", "--memory=128m", "--memory-swap=128m",
+                    "--cpus=1", "--pids-limit=32",
+                    "--mount", "type=volume,src=" + self.volume + ",dst=/fault",
+                    "--entrypoint", "sh", self.args.helper_image,
                     "-c", "while :; do sleep 60; done")
-        self.live = True
+        self.helper_live = True
+        self.shell("mkdir -p /fault/db; printf %s " + self.run_id + " > /fault/identity")
+        self.start_broker(image_id=image["Id"])
         self.initial_state = self.inspect()["state"]
-        port = self.docker("port", self.container, "6754/tcp").stdout.strip()
-        check(re.fullmatch(r"127\.0\.0\.1:\d+", port), "published endpoint is not loopback")
-        self.endpoint = "http://" + port
-        self.result["endpoint"] = self.endpoint
         version = self.docker("exec", self.container, "mqlite", "version").stdout.strip()
         check(version == "mqlite " + self.args.expected_version.partition("-rc.")[0], "binary version mismatch")
         self.result["binary_version"] = version
-        self.result["binary_sha256"] = self.shell("sha256sum /usr/local/bin/mqlite").stdout.split()[0]
-        self.shell("mkdir -p /fault/db; printf %s " + self.run_id + " > /fault/identity")
-        self.start_broker()
+        extracted = self.out / ".broker-mqlite.tmp"
+        try:
+            self.docker("cp", self.container + ":/usr/local/bin/mqlite", str(extracted))
+            self.result["binary_sha256"] = hashlib.sha256(extracted.read_bytes()).hexdigest()
+        finally:
+            if extracted.exists():
+                extracted.unlink()
         unauthenticated, _ = self.request("/mqlite.v1.AdminService/Status", {}, token=False)
         check(unauthenticated == 401, "broker accepted an unauthenticated RPC")
         self.rpc("Admin", "CreateQueue", {"name": self.queue, "config": {"lock_duration_ms": 300000}})
@@ -335,12 +377,7 @@ class Drill:
         locked = self.rpc("Queue", "Receive", {"queue": self.queue, "max_messages": 1})["messages"][0]
         self.verify_wire(locked, 1)
         denied_http, denied_cli = self.message("denied-http"), self.message("denied-cli")
-        # docker cp into a read-only-root container can reject even a tmpfs path.
-        self.docker("exec", "-i", self.container, "sh", "-c", "base64 -d >/tmp/denied.bin",
-                    input_text=denied_cli["body"])
-        check(self.shell("sha256sum /tmp/denied.bin").stdout.split()[0]
-              == hashlib.sha256(base64.b64decode(denied_cli["body"])).hexdigest(),
-              "CLI input file differs from the independent expected body")
+        denied_cli_bytes = base64.b64decode(denied_cli["body"])
         self.logs("before-full")
         self.record("fault.jsonl", {"event": "fill-start"})
         fill = self.shell("dd if=/dev/zero of=/fault/filler bs=1048576", required=False)
@@ -351,9 +388,10 @@ class Drill:
         self.record("fault.jsonl", {"event": "http-send", "status": status, "response": raw.decode()})
         check(status >= 400 and FULL.search(raw.decode()) and "seq_numbers" not in json.loads(raw),
               "full disk send did not return an explicit failure without acknowledgement")
-        cli = self.docker("exec", "-e", "MQLITE_TOKEN", "-e", "MQLITE_ENDPOINT=http://127.0.0.1:6754",
-                          self.container, "mqlite", "send", self.queue, "--file", "/tmp/denied.bin",
-                          "--message-id", denied_cli["message_id"], "--output", "json", required=False)
+        cli = self.docker_bytes("exec", "-i", "-e", "MQLITE_TOKEN", "-e", "MQLITE_ENDPOINT=http://127.0.0.1:6754",
+                                self.container, "mqlite", "send", self.queue, "-",
+                                "--message-id", denied_cli["message_id"], "--output", "json",
+                                input_bytes=denied_cli_bytes, required=False)
         check(cli.returncode != 0 and FULL.search(cli.stderr) and not cli.stdout.strip(),
               "full disk CLI send did not exit nonzero with a disk-full error")
         self.result["full_http_status"], self.result["full_cli_exit"] = status, cli.returncode
@@ -403,16 +441,22 @@ class Drill:
                            holder_restarts=0, retained_snapshot="retained-before-restart", final_snapshot="drained-final")
         self.docker("rm", "-f", "-v", self.container)
         self.live = False
+        self.docker("rm", "-f", "-v", self.helper)
+        self.helper_live = False
+        self.docker("volume", "rm", "-f", self.volume)
+        self.volume_live = False
         self.result["container_preserved"] = False
 
     def finish(self, error=None):
         if error is not None:
             self.result["error"] = str(error)
-            self.result["container_preserved"] = self.live
-            if self.live:
+            self.result["container_preserved"] = self.live or self.helper_live
+            if self.live and self.helper_live:
                 try:
                     self.inspect()
-                    (self.out / "broker.log").write_text(self.shell("cat /tmp/broker.log", required=False).stdout)
+                    res = subprocess.run([self.args.docker, "logs", self.container],
+                                         capture_output=True, text=True, timeout=30, env=self.env)
+                    (self.out / "broker.log").write_text(res.stdout + res.stderr, encoding="utf-8")
                     if self.broker_live:
                         self.stop_broker("KILL")
                     self.copy_database("failure-snapshot")
@@ -429,6 +473,8 @@ def main():
     parser.add_argument("--expected-revision", required=True, help="exact 40-character OCI commit SHA")
     parser.add_argument("--expected-version", required=True, help="exact OCI X.Y.Z or X.Y.Z-rc.N")
     parser.add_argument("--output", required=True, type=Path, help="new evidence directory (must not exist)")
+    parser.add_argument("--helper-image", default="alpine:3.24",
+                        help="local linux/amd64 helper image with sh/dd/df/tar (no pull; defaults to alpine:3.24)")
     parser.add_argument("--docker", default="docker", help="Docker executable")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.expected_revision):

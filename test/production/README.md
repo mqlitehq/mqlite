@@ -37,7 +37,12 @@ The database schema expectation is currently 7; changing it requires reviewing t
 restore fixtures and acceptance contract.
 
 The supervisor starts two resource-limited containers on one private internal
-network, with no published ports. A fresh broker database and a separate embedded
+network, with no published ports. Because the candidate broker image is minimal
+`FROM scratch` (no shell or OS utilities), the supervisor hashes the broker binary
+via `docker cp` and runs authenticated `/metrics` scrapes and cgroup v2 memory
+sampling through unprivileged read-only ephemeral helpers from the verified runner
+image (binding container ID, PID 1 in `cgroup.procs`, and the 512 MiB `memory.max`
+limit). A fresh broker database and a separate embedded
 outbox database use different directories. The runner never opens the broker
 database while it is running. Authentication tokens are generated for this run,
 passed through environment variables, and excluded from saved container metadata.

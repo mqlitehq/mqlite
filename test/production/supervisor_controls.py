@@ -299,6 +299,35 @@ sys.exit(case.get('exit', 0))
             conn.close()
         DETAILS["final_state"] = {"rejected_fields": rejected, "actual_sqlite_business_row_rejected": True}
 
+    def test_09_scratch_cgroup_memory_binding_rejects_wrong_pid_or_missing_fields(self):
+        cid = "a" * 64
+        limit = 512 * SUP.MIB
+        valid = (
+            "===DIR===\n/sys/fs/cgroup/docker/" + cid + "\n"
+            "===PROCS===\n1\n7\n"
+            "===MAX===\n" + str(limit) + "\n"
+            "===MEM===\nanon 12345678\nfile 4096\n"
+            "===DF===\nFilesystem 1024-blocks Used Available Capacity Mounted on\n"
+            "overlay 100000000 50000000 50000000 50% /\n"
+        )
+        parsed = SUP.parse_cgroup_memory_sample(valid, cid, limit)
+        self.assertEqual(parsed["anonymous_bytes"], 12345678)
+        self.assertEqual(parsed["file_cache_bytes"], 4096)
+        self.assertEqual(parsed["vm_free_bytes"], 50000000 * 1024)
+        for label, bad_raw, bad_cid, bad_limit in (
+            ("wrong-cid", valid, "b" * 64, limit),
+            ("missing-pid1", valid.replace("===PROCS===\n1\n7\n", "===PROCS===\n7\n"), cid, limit),
+            ("wrong-memory-max", valid, cid, 256 * SUP.MIB),
+            ("missing-max", valid.replace("===MAX===\n" + str(limit) + "\n", ""), cid, limit),
+            ("missing-anon", valid.replace("anon 12345678\n", ""), cid, limit),
+            ("missing-file", valid.replace("file 4096\n", ""), cid, limit),
+            ("missing-df", valid.replace("===DF===\nFilesystem 1024-blocks Used Available Capacity Mounted on\noverlay 100000000 50000000 50000000 50% /\n", ""), cid, limit),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    SUP.parse_cgroup_memory_sample(bad_raw, bad_cid, bad_limit)
+        DETAILS["scratch_cgroup_binding"] = {"valid_cid_pid1_limit_bound": True, "rejected_controls": 7}
+
 
 if __name__ == '__main__':
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Controls)
