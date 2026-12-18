@@ -112,14 +112,18 @@ gates enforce three independent checks on every multi-platform candidate
 2. `.github/scripts/image_candidate.py` audits every OCI layer against a strict
    minimal `scratch` allowlist (rejecting any unexpected file, directory,
    device/FIFO, whiteout, or link escaping `/usr/share/zoneinfo`).
-3. A checksum-verified Trivy release scans each exported platform archive
-   against a fresh vulnerability database, verifying the exact `ImageID`,
-   `DiffIDs`, and platform metadata, rejecting any detected OS userland or OS
-   package inventory, and failing on any HIGH/CRITICAL finding without advisory
-   exclusions. Update the scanner version and checksum together after reviewing
-   the official release. CI and release image builds bypass the runtime stage's
-   cache and pull fresh builder inputs so CA certificates and Go toolchain
-   security patches stay current.
+3. A checksum-verified Trivy release (`--scanners vuln --pkg-types os
+   --severity HIGH,CRITICAL`) scans each exported platform archive against a
+   fresh vulnerability database, verifying the exact `ImageID`, `DiffIDs`, and
+   platform metadata, rejecting any detected OS userland or OS package
+   inventory, and failing on any HIGH/CRITICAL finding without advisory
+   exclusions. (This OS-package Trivy gate plus the Go `govulncheck -mode=binary`
+   gate and OCI layer allowlist are distinct bounded checks — not a blanket
+   claim of zero findings across every external component or severity.) Update
+   the scanner version and checksum together after reviewing the official
+   release. CI and release image builds bypass the runtime stage's cache and
+   pull fresh builder inputs so CA certificates and Go toolchain security
+   patches stay current.
 
 ## How the freeze is enforced
 

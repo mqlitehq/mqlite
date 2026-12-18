@@ -472,8 +472,11 @@ func loadChunkedReceiveAttempt(ctx context.Context, tx *txn, queue string, now i
 	var assembled strings.Builder
 	for idx := 0; idx < manifest.ChunkCount; idx++ {
 		var raw string
+		// Project chunk response as BLOB so remote Hrana/Turso servers that truncate
+		// ordinary TEXT results at embedded NUL bytes (MQLITE-197) preserve the leading
+		// "\x00mqlite:chunk:v1:" prefix and full chunk payload verbatim.
 		err := tx.QueryRowContext(ctx,
-			`SELECT response FROM receive_attempts WHERE queue=? AND attempt_id=? AND expires_at>?`,
+			`SELECT CAST(response AS BLOB) FROM receive_attempts WHERE queue=? AND attempt_id=? AND expires_at>?`,
 			queue, chunkAttemptRowID(manifest.ChunkKey, idx), now).Scan(&raw)
 		if err != nil {
 			return nil, fmt.Errorf("mqlite: read receive attempt chunk %d/%d: %w", idx+1, manifest.ChunkCount, err)

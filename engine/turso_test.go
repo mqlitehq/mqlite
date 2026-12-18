@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1475,6 +1479,338 @@ func TestTursoBatchSettle(t *testing.T) {
 	if m, err := e.Stats(ctx, q); err != nil || m.Total != 0 {
 		t.Fatalf("total=%d after fast AttemptID batch settle, want 0 (err %v)", m.Total, err)
 	}
+}
+
+// TestTursoReceiveAndDeleteChunkedReceiptReplay proves on the real dedicated
+// Turso/libSQL verification database that oversized ReceiveAndDelete + AttemptID
+// receipts (>4.5 MB serialized JSON) commit atomically as <=4 MB chunked rows,
+// survive both caller response loss and lost COMMIT acknowledgement
+// (ErrOutcomeUnknown), replay byte-for-byte via SELECT CAST(response AS BLOB)
+// even when remote TEXT cells truncate at embedded NUL bytes, leave the tail
+// message untouched active with delivery_count=0, align delivered/receive_deleted
+// counters, and clean up completely on forced queue deletion.
+func TestTursoReceiveAndDeleteChunkedReceiptReplay(t *testing.T) {
+	dsn := os.Getenv("MQLITE_TEST_DB")
+	if dsn == "" {
+		t.Skip("set MQLITE_TEST_DB (and MQLITE_TEST_DB_AUTH_TOKEN) to run the Turso integration test")
+	}
+	token := os.Getenv("MQLITE_TEST_DB_AUTH_TOKEN")
+	if os.Getenv(remoteTestResetConfirmEnv) != "1" || token == "" {
+		t.Fatal("explicit reset confirmation and authentication are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+
+	openRemote := func() *Engine {
+		t.Helper()
+		eng, err := Open(ctx, Options{
+			DB:                dsn,
+			AuthToken:         token,
+			DisableBackground: true,
+			Logger:            slog.New(tursoSoakLogHandler{report: func(error) {}}),
+		})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("remote open: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if !eng.Remote() {
+			_ = eng.Close()
+			t.Fatal("verification requires a remote store")
+		}
+		return eng
+	}
+
+	e := openRemote()
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Errorf("remote close: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+	})
+
+	const (
+		qDirect = "chunked-receipt-turso"
+		qLost   = "chunked-receipt-turso-lost"
+	)
+	cleanupTursoQueues(t, e, qDirect, qLost)
+
+	observePair := func(eng *Engine, queue string) (delivered, receiveDeleted uint64) {
+		t.Helper()
+		for _, ev := range eng.Observability(ctx).Messages {
+			if ev.Queue != queue {
+				continue
+			}
+			switch ev.Event {
+			case "delivered":
+				delivered = ev.Count
+			case "receive_deleted":
+				receiveDeleted = ev.Count
+			}
+		}
+		return delivered, receiveDeleted
+	}
+
+	// 1 MiB body (~1.4 MB base64) + 520 KiB '<' (~3.19 MB \u003c JSON) > 4.5 MB -> chunked.
+	body0 := bytes.Repeat([]byte{0x42}, 1<<20)
+	subj0 := strings.Repeat("<", 520<<10)
+	tailBody := []byte("turso-chunked-tail-payload")
+	const tailSubj = "turso-chunked-tail-subject"
+
+	t.Run("direct_discarded_first_response_and_cold_replay", func(t *testing.T) {
+		_, _ = e.DeleteQueueWithOptions(ctx, qDirect, DeleteOptions{Force: true})
+		if err := e.CreateQueue(ctx, qDirect, QueueConfig{LockDurationMs: 60_000, MaxDeliveryCount: 2}); err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("create queue: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		seqs, err := e.Send(ctx, qDirect,
+			OutMessage{MessageID: "turso-big-0", Body: body0, Subject: subj0},
+			OutMessage{MessageID: "turso-tail-1", Body: tailBody, Subject: tailSubj},
+		)
+		if err != nil || len(seqs) != 2 {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("send: len=%d category=%s fingerprint=%s", len(seqs), detail.Category, detail.Fingerprint)
+		}
+
+		attBig := fmt.Sprintf("turso-chunk-direct-%d", time.Now().UnixNano())
+		first, err := e.Receive(ctx, qDirect, ReceiveOptions{MaxMessages: 2, Mode: ReceiveAndDelete, AttemptID: attBig})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("first ReceiveAndDelete: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if len(first) != 1 || first[0].SeqNumber != seqs[0] || first[0].MessageID != "turso-big-0" ||
+			first[0].DeliveryCount != 1 || first[0].LockToken != "" || first[0].LockedUntilMs != 0 ||
+			!bytes.Equal(first[0].Body, body0) || first[0].Subject != subj0 {
+			t.Fatalf("first ReceiveAndDelete mismatch: len=%d", len(first))
+		}
+		// Simulate caller losing the first successful response.
+		first = nil
+
+		var attemptRows int
+		var maxChunkBytes int64
+		if err := e.db.sql.QueryRowContext(ctx,
+			`SELECT COUNT(*), COALESCE(MAX(LENGTH(CAST(response AS BLOB))), 0) FROM receive_attempts WHERE queue=?`,
+			qDirect).Scan(&attemptRows, &maxChunkBytes); err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("inspect receive_attempts: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if attemptRows < 3 || maxChunkBytes > remoteDeleteAttemptMaxBlobBytes {
+			t.Fatalf("receive_attempts rows=%d maxBytes=%d, want >=3 and <=%d", attemptRows, maxChunkBytes, remoteDeleteAttemptMaxBlobBytes)
+		}
+
+		var tailActive, tailDC int
+		if err := e.db.sql.QueryRowContext(ctx,
+			`SELECT COUNT(*), COALESCE(SUM(delivery_count), 0) FROM messages WHERE queue=? AND state='active'`,
+			qDirect).Scan(&tailActive, &tailDC); err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("inspect tail: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if tailActive != 1 || tailDC != 0 {
+			t.Fatalf("tail before replay: active=%d sumDC=%d, want 1/0", tailActive, tailDC)
+		}
+
+		deliv, rdel := observePair(e, qDirect)
+		if deliv != 1 || rdel != 1 {
+			t.Fatalf("counters after first receive: delivered=%d receive_deleted=%d, want 1/1", deliv, rdel)
+		}
+
+		// Same-ID replay on the same engine: exact byte-for-byte match, no counter double-count.
+		rep1, err := e.Receive(ctx, qDirect, ReceiveOptions{MaxMessages: 2, Mode: ReceiveAndDelete, AttemptID: attBig})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("same-engine replay: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if len(rep1) != 1 || rep1[0].SeqNumber != seqs[0] || rep1[0].MessageID != "turso-big-0" ||
+			rep1[0].DeliveryCount != 1 || rep1[0].LockToken != "" || rep1[0].LockedUntilMs != 0 ||
+			!bytes.Equal(rep1[0].Body, body0) || rep1[0].Subject != subj0 {
+			t.Fatalf("same-engine replay mismatch: len=%d", len(rep1))
+		}
+		deliv, rdel = observePair(e, qDirect)
+		if deliv != 1 || rdel != 1 {
+			t.Fatalf("counters after replay: delivered=%d receive_deleted=%d, want 1/1", deliv, rdel)
+		}
+
+		// Cold same-ID replay on a fresh Engine instance against the same real Turso DB.
+		eCold := openRemote()
+		rep2, err := eCold.Receive(ctx, qDirect, ReceiveOptions{MaxMessages: 2, Mode: ReceiveAndDelete, AttemptID: attBig})
+		closeErr := eCold.Close()
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("cold replay: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if closeErr != nil {
+			detail := describeError(closeErr, time.Now().UnixMilli())
+			t.Fatalf("cold engine close: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if len(rep2) != 1 || rep2[0].SeqNumber != seqs[0] || rep2[0].MessageID != "turso-big-0" ||
+			rep2[0].DeliveryCount != 1 || !bytes.Equal(rep2[0].Body, body0) || rep2[0].Subject != subj0 {
+			t.Fatalf("cold replay mismatch: len=%d", len(rep2))
+		}
+
+		// Tail message drains cleanly under a distinct AttemptID.
+		attTail := fmt.Sprintf("turso-chunk-tail-%d", time.Now().UnixNano())
+		tail, err := e.Receive(ctx, qDirect, ReceiveOptions{MaxMessages: 2, Mode: ReceiveAndDelete, AttemptID: attTail})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("tail receive: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if len(tail) != 1 || tail[0].SeqNumber != seqs[1] || tail[0].MessageID != "turso-tail-1" ||
+			tail[0].DeliveryCount != 1 || !bytes.Equal(tail[0].Body, tailBody) || tail[0].Subject != tailSubj {
+			t.Fatalf("tail receive mismatch: len=%d", len(tail))
+		}
+		deliv, rdel = observePair(e, qDirect)
+		if deliv != 2 || rdel != 2 {
+			t.Fatalf("counters after tail drain: delivered=%d receive_deleted=%d, want 2/2", deliv, rdel)
+		}
+		if st, err := e.Stats(ctx, qDirect); err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("final stats=%+v err=%v, want 0/0", st, err)
+		}
+
+		res, err := e.DeleteQueueWithOptions(ctx, qDirect, DeleteOptions{Force: true})
+		if err != nil || !res.Deleted {
+			t.Fatalf("force delete %s: res=%+v err=%v", qDirect, res, err)
+		}
+		var leftAttempts, leftMsgs int
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue=?`, qDirect).Scan(&leftAttempts); err != nil {
+			t.Fatalf("count leftover attempts: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, qDirect).Scan(&leftMsgs); err != nil {
+			t.Fatalf("count leftover messages: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if leftAttempts != 0 || leftMsgs != 0 {
+			t.Fatalf("cleanup left attempts=%d messages=%d, want 0/0", leftAttempts, leftMsgs)
+		}
+		t.Logf("Turso direct chunked replay OK: attemptRows=%d maxChunkBytes=%d delivered=%d receive_deleted=%d",
+			attemptRows, maxChunkBytes, deliv, rdel)
+	})
+
+	t.Run("lost_commit_ack_then_same_id_replay", func(t *testing.T) {
+		parsed, err := url.Parse(dsn)
+		if err != nil || parsed.Host == "" {
+			t.Fatal("unable to parse remote verification host")
+		}
+		upstream := &url.URL{Scheme: "https", Host: parsed.Host}
+		var sawAttemptInsert atomic.Bool
+		var droppedCommit atomic.Bool
+
+		proxy := httputil.NewSingleHostReverseProxy(upstream)
+		origDirector := proxy.Director
+		proxy.Director = func(req *http.Request) {
+			origDirector(req)
+			req.Host = upstream.Host
+			req.Header.Set("Accept-Encoding", "identity")
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqBytes, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err != nil {
+				http.Error(w, "read error", http.StatusBadGateway)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(reqBytes))
+			r.ContentLength = int64(len(reqBytes))
+			if bytes.Contains(reqBytes, []byte("INSERT OR REPLACE INTO receive_attempts")) {
+				sawAttemptInsert.Store(true)
+			}
+			isCommit := bytes.Contains(reqBytes, []byte(`"COMMIT"`)) || bytes.Contains(reqBytes, []byte(`"commit"`))
+			if isCommit && sawAttemptInsert.Load() && droppedCommit.CompareAndSwap(false, true) {
+				// Forward the COMMIT to real Turso so it genuinely commits, then
+				// replace the HTTP 200 acknowledgement with HTTP 503.
+				rec := httptest.NewRecorder()
+				proxy.ServeHTTP(rec, r)
+				if rec.Code != http.StatusOK {
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(rec.Body.Bytes())
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("upstream unavailable"))
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+
+		proxyDSN := "libsql://" + strings.TrimPrefix(srv.URL, "http://") + "?tls=0"
+		ep, err := Open(ctx, Options{
+			DB:                proxyDSN,
+			AuthToken:         token,
+			DisableBackground: true,
+			Logger:            slog.New(tursoSoakLogHandler{report: func(error) {}}),
+		})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("proxy open: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		defer func() {
+			if cerr := ep.Close(); cerr != nil {
+				detail := describeError(cerr, time.Now().UnixMilli())
+				t.Errorf("proxy close: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+			}
+		}()
+
+		_, _ = e.DeleteQueueWithOptions(ctx, qLost, DeleteOptions{Force: true})
+		if err := ep.CreateQueue(ctx, qLost, QueueConfig{LockDurationMs: 60_000, MaxDeliveryCount: 2}); err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("create queue: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		seqs, err := ep.Send(ctx, qLost,
+			OutMessage{MessageID: "turso-lost-0", Body: body0, Subject: subj0},
+			OutMessage{MessageID: "turso-lost-tail-1", Body: tailBody, Subject: tailSubj},
+		)
+		if err != nil || len(seqs) != 2 {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("send: len=%d category=%s fingerprint=%s", len(seqs), detail.Category, detail.Fingerprint)
+		}
+
+		attLost := fmt.Sprintf("turso-chunk-lost-%d", time.Now().UnixNano())
+		got, err := ep.Receive(ctx, qLost, ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: attLost})
+		if !droppedCommit.Load() {
+			t.Fatal("proxy did not intercept and drop COMMIT ack after chunked receive_attempts insert")
+		}
+		if !errors.Is(err, ErrOutcomeUnknown) || len(got) != 0 {
+			t.Fatalf("after lost COMMIT ack: len=%d err=%v, want 0 and ErrOutcomeUnknown", len(got), err)
+		}
+
+		// Caller retries with the exact same AttemptID -> recovers full oversized message from real Turso.
+		rep, err := ep.Receive(ctx, qLost, ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: attLost})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("replay after lost ack: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if len(rep) != 1 || rep[0].SeqNumber != seqs[0] || rep[0].MessageID != "turso-lost-0" ||
+			rep[0].DeliveryCount != 1 || !bytes.Equal(rep[0].Body, body0) || rep[0].Subject != subj0 {
+			t.Fatalf("replay after lost ack mismatch: len=%d", len(rep))
+		}
+
+		// Tail message remains untouched until claimed under a new AttemptID.
+		tail, err := ep.Receive(ctx, qLost, ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: attLost + "-tail"})
+		if err != nil {
+			detail := describeError(err, time.Now().UnixMilli())
+			t.Fatalf("tail receive after lost ack: category=%s fingerprint=%s", detail.Category, detail.Fingerprint)
+		}
+		if len(tail) != 1 || tail[0].SeqNumber != seqs[1] || tail[0].MessageID != "turso-lost-tail-1" ||
+			tail[0].DeliveryCount != 1 || !bytes.Equal(tail[0].Body, tailBody) || tail[0].Subject != tailSubj {
+			t.Fatalf("tail receive mismatch: len=%d", len(tail))
+		}
+		if st, err := e.Stats(ctx, qLost); err != nil || st.Total != 0 || st.DeadLettered != 0 {
+			t.Fatalf("final lost-ack queue stats=%+v err=%v, want 0/0", st, err)
+		}
+		res, err := e.DeleteQueueWithOptions(ctx, qLost, DeleteOptions{Force: true})
+		if err != nil || !res.Deleted {
+			t.Fatalf("force delete %s: res=%+v err=%v", qLost, res, err)
+		}
+		var leftAttempts, leftMsgs int
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue=?`, qLost).Scan(&leftAttempts); err != nil {
+			t.Fatalf("count leftover attempts: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, qLost).Scan(&leftMsgs); err != nil {
+			t.Fatalf("count leftover messages: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if leftAttempts != 0 || leftMsgs != 0 {
+			t.Fatalf("cleanup left attempts=%d messages=%d, want 0/0", leftAttempts, leftMsgs)
+		}
+		t.Logf("Turso lost-COMMIT-ack chunked replay OK: droppedCommit=%v seqs=%v", droppedCommit.Load(), seqs)
+	})
 }
 
 // The performance soak is a deliberately opt-in, closed-loop test of the real

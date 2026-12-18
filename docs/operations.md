@@ -444,6 +444,23 @@ lease to expire), and verify every queue reports `locked=0`. Do not use an older
 local CLI for inspection or vacuum during a maintenance window that still has live
 tokens.
 
+Chunked `ReceiveAndDelete + AttemptID` receipts (introduced on schema token `7`
+after v0.4.3) are written whenever a full serialized receipt exceeds `4,500,000`
+bytes — including multi-message local SQLite batches (for example, four 1 MiB
+messages) as well as oversized single messages on remote stores. Although
+`schemaVersion` stays `7` and a v0.4.3 binary can still open the database, the
+older v0.4.3 decoder expects a direct message array and cannot replay a chunked
+manifest (`invalid response`). Before downgrading from a build that writes
+chunked receipts back to v0.4.3:
+
+1. Pause traffic that may issue new `ReceiveAndDelete + AttemptID` calls large
+   enough to trigger chunked receipts.
+2. Keep a new-version instance running and reconcile every in-flight or
+   ambiguous `AttemptID` within its validity window (waiting for TTL expiry
+   alone discards the receipt and cannot recover an unconfirmed response).
+3. Switch to the v0.4.3 binary only after all pending `AttemptID` replays have
+   been settled.
+
 For a cutover from **v0.3.0, v0.3.1, v0.3.2 or withdrawn v0.3.3 to v0.4.0**,
 the schema changes
 from **5 → 7** while port **6754** stays unchanged. Durable queue lifecycle and
