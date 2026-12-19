@@ -328,6 +328,177 @@ sys.exit(case.get('exit', 0))
                     SUP.parse_cgroup_memory_sample(bad_raw, bad_cid, bad_limit)
         DETAILS["scratch_cgroup_binding"] = {"valid_cid_pid1_limit_bound": True, "rejected_controls": 7}
 
+    def test_10_helper_timeout_cleanup_and_unrelated_isolation(self):
+        from unittest.mock import patch
+        import subprocess
+        import types
+
+        sha = "a" * 40
+        version = "0.4.4"
+        images = {"broker": "sha256:" + "1" * 64, "runner": "sha256:" + "2" * 64}
+
+        def run_scenario(helper_refuses_stop=False, fail_verify_ps=False):
+            containers = {
+                "unrelated-host-service": {
+                    "Name": "/unrelated-host-service",
+                    "Id": "f" * 64,
+                    "Image": "sha256:" + "9" * 64,
+                    "State": {"Running": True, "ExitCode": 0, "OOMKilled": False},
+                    "RestartCount": 0,
+                    "Config": {"Labels": {"app": "unrelated"}},
+                }
+            }
+            observed = {"helper_name": None, "helper_labels": {}, "unrelated_touched": False, "ps_calls": 0}
+
+            def parse_labels(argv):
+                labels = {}
+                for i, tok in enumerate(argv):
+                    if tok == "--label" and i + 1 < len(argv) and "=" in argv[i + 1]:
+                        k, v = argv[i + 1].split("=", 1)
+                        labels[k] = v
+                return labels
+
+            def fake_run(argv, **kwargs):
+                cmd = argv[1]
+                if cmd == "image":
+                    lbls = {
+                        "org.opencontainers.image.source": "https://github.com/mqlitehq/mqlite",
+                        "org.opencontainers.image.revision": sha,
+                        "org.opencontainers.image.version": version,
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        json.dumps([{"Os": "linux", "Architecture": "amd64",
+                                     "Config": {"Labels": lbls}, "Id": argv[3]}]),
+                        "",
+                    )
+                if cmd == "network":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if cmd == "run":
+                    self.assertIn("--name", argv)
+                    name = argv[argv.index("--name") + 1]
+                    labels = parse_labels(argv)
+                    role = labels.get(SUP.ROLE_LABEL, "unknown")
+                    img = images["broker"] if role == "broker" else images["runner"]
+                    cid = hashlib.sha256(name.encode()).hexdigest()
+                    containers[name] = {
+                        "Name": "/" + name, "Id": cid, "Image": img,
+                        "State": {"Running": True, "ExitCode": 0, "OOMKilled": False},
+                        "RestartCount": 0, "Config": {"Labels": labels},
+                    }
+                    if role == "helper":
+                        observed["helper_name"] = name
+                        observed["helper_labels"] = labels
+                        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 45))
+                    return subprocess.CompletedProcess(argv, 0, cid + "\n", "")
+                if cmd == "exec":
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        json.dumps({"version": version, "schema_version": "7",
+                                    "backend": "local file", "auth": True, "ping_ms": 0}),
+                        "",
+                    )
+                if cmd == "ps":
+                    observed["ps_calls"] += 1
+                    if fail_verify_ps and observed["ps_calls"] >= 2:
+                        return subprocess.CompletedProcess(argv, 1, "", "daemon unavailable")
+                    filters = [argv[i + 1] for i, t in enumerate(argv) if t == "--filter"]
+                    matched = []
+                    for cname, item in containers.items():
+                        clabels = item["Config"]["Labels"]
+                        ok = True
+                        for flt in filters:
+                            if flt.startswith("label="):
+                                k, v = flt[len("label="):].split("=", 1)
+                                if clabels.get(k) != v:
+                                    ok = False
+                        if ok:
+                            matched.append(cname)
+                    return subprocess.CompletedProcess(argv, 0, "\n".join(matched) + ("\n" if matched else ""), "")
+                if cmd == "inspect":
+                    target = argv[-1]
+                    if target == "unrelated-host-service" or target == "f" * 64:
+                        observed["unrelated_touched"] = True
+                    for cname, item in containers.items():
+                        if target in (cname, item["Id"]):
+                            return subprocess.CompletedProcess(argv, 0, json.dumps([item]), "")
+                    return subprocess.CompletedProcess(argv, 1, "", "Error: No such object: " + target)
+                if cmd in ("stop", "kill", "rm"):
+                    target = argv[-1]
+                    if target == "unrelated-host-service" or target == "f" * 64:
+                        observed["unrelated_touched"] = True
+                    for cname, item in list(containers.items()):
+                        if target in (cname, item["Id"]):
+                            if item["Config"]["Labels"].get(SUP.ROLE_LABEL) == "helper" and helper_refuses_stop:
+                                return subprocess.CompletedProcess(argv, 1, "", "cannot stop stubborn helper")
+                            if cmd == "rm":
+                                del containers[cname]
+                            else:
+                                item["State"]["Running"] = False
+                            return subprocess.CompletedProcess(argv, 0, target + "\n", "")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                raise AssertionError("unexpected docker command: " + repr(argv))
+
+            class FakeLogs:
+                def __init__(self, *a):
+                    pass
+                def finish(self):
+                    pass
+                def report(self):
+                    return {"errors": 0, "reader_failure": None, "reader_exit_code": 0}
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "run"
+                out.mkdir()
+                args = types.SimpleNamespace(
+                    docker="simulation", expected_revision=sha, expected_version=version,
+                    allow_dirty=False, duration_seconds=86400,
+                    broker_image=images["broker"], runner_image=images["runner"],
+                )
+                with patch.object(SUP, "Logs", FakeLogs), \
+                     patch.object(SUP.subprocess, "run", fake_run), \
+                     patch.object(SUP.subprocess, "check_output", side_effect=[sha, ""]), \
+                     patch.object(SUP.shutil, "disk_usage", return_value=types.SimpleNamespace(free=32 * SUP.GIB)):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        SUP.execute(args, out)
+                meta = json.loads((out / "metadata.json").read_text())
+                return meta, containers, observed
+
+        # Case 1: Timed-out helper is named/labeled, stopped, and removed; unrelated container untouched.
+        meta_ok, c_ok, obs_ok = run_scenario()
+        run_id = meta_ok["run_id"]
+        self.assertTrue(obs_ok["helper_name"].startswith(run_id + "-helper-"))
+        self.assertEqual(obs_ok["helper_labels"].get(SUP.RUN_ID_LABEL), run_id)
+        self.assertEqual(obs_ok["helper_labels"].get(SUP.ROLE_LABEL), "helper")
+        self.assertTrue(meta_ok["helper_cleanup"]["verified"])
+        self.assertEqual(meta_ok["cleanup_errors"], [])
+        self.assertIn(obs_ok["helper_name"], meta_ok["helper_cleanup"]["cleaned"])
+        self.assertNotIn(obs_ok["helper_name"], c_ok)
+        self.assertTrue(c_ok["unrelated-host-service"]["State"]["Running"])
+        self.assertFalse(obs_ok["unrelated_touched"])
+
+        # Case 2: Stubborn timed-out helper cannot be stopped -> verified=False & cleanup_errors non-empty.
+        meta_bad, c_bad, obs_bad = run_scenario(helper_refuses_stop=True)
+        self.assertFalse(meta_bad["helper_cleanup"]["verified"])
+        self.assertTrue(meta_bad["cleanup_errors"])
+        self.assertIn(obs_bad["helper_name"], meta_bad["helper_cleanup"]["remaining_running"])
+        self.assertTrue(c_bad["unrelated-host-service"]["State"]["Running"])
+        self.assertFalse(obs_bad["unrelated_touched"])
+
+        # Case 3: Post-cleanup verification query fails -> verified=False & cleanup_errors non-empty.
+        meta_ps, c_ps, obs_ps = run_scenario(fail_verify_ps=True)
+        self.assertFalse(meta_ps["helper_cleanup"]["verified"])
+        self.assertTrue(meta_ps["cleanup_errors"])
+        self.assertTrue(c_ps["unrelated-host-service"]["State"]["Running"])
+        self.assertFalse(obs_ps["unrelated_touched"])
+
+        DETAILS["helper_timeout_cleanup"] = {
+            "timeout_cleaned_verified": True,
+            "stubborn_helper_rejected": True,
+            "verify_query_failure_rejected": True,
+            "unrelated_host_container_untouched": True,
+        }
+
 
 if __name__ == '__main__':
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Controls)

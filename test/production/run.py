@@ -19,6 +19,9 @@ import uuid
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
+RUN_ID_LABEL = "mqlite.acceptance.run_id"
+ROLE_LABEL = "mqlite.acceptance.role"
+HELPER_KIND_LABEL = "mqlite.acceptance.helper_kind"
 
 
 def require(ok, message):
@@ -203,9 +206,15 @@ def execute(args, out):
 
     run_id = "mqlite-acceptance-" + uuid.uuid4().hex[:12]
     names = {"broker": run_id + "-broker", "runner": run_id + "-runner"}
+    helper_prefix = run_id + "-helper-"
     metadata = {
         "run_id": run_id, "source_sha": source_sha, "source_dirty": dirty,
         "version": args.expected_version, "images": images, "containers": names, "network": run_id,
+        "helper_namespace": {
+            "prefix": helper_prefix,
+            "run_id_label": RUN_ID_LABEL + "=" + run_id,
+            "role_label": ROLE_LABEL + "=helper",
+        },
         "duration_seconds": args.duration_seconds, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "supervisor_pid": os.getpid(), "supervisor_sha256": file_hash(Path(__file__)),
         "budgets": {"memory_bytes_each": 512 * MIB, "cpus_each": 1,
@@ -219,6 +228,7 @@ def execute(args, out):
     (out / "broker-data").mkdir()
     (out / "outbox-data").mkdir()
     network_created, started, monitors = False, [], {}
+    active_helpers, helper_seq = set(), 0
     token = "mqk_" + uuid.uuid4().hex
     monitor_token = "mqk_" + uuid.uuid4().hex
     env = dict(os.environ, MQLITE_TOKENS=token, MQLITE_TOKEN=token,
@@ -235,6 +245,99 @@ def execute(args, out):
         state = raw["State"]
         # Keep only non-secret runtime state, never Config.Env.
         return {"id": raw["Id"], "state": state, "restart_count": raw["RestartCount"]}
+
+    def run_helper(kind, *run_args, timeout=45, required=True, env=None):
+        nonlocal helper_seq
+        helper_seq += 1
+        name = f"{helper_prefix}{kind}-{helper_seq}"
+        # Register the deterministic name before invoking docker run so even a
+        # client timeout after container creation leaves an attributable handle.
+        active_helpers.add(name)
+        result = docker("run", "--rm", "--name", name,
+                        "--label", RUN_ID_LABEL + "=" + run_id,
+                        "--label", ROLE_LABEL + "=helper",
+                        "--label", HELPER_KIND_LABEL + "=" + kind,
+                        *run_args, timeout=timeout, required=required, env=env)
+        active_helpers.discard(name)
+        return result
+
+    def list_owned_helpers():
+        out_names = docker("ps", "-a", "--no-trunc",
+                           "--filter", "label=" + RUN_ID_LABEL + "=" + run_id,
+                           "--filter", "label=" + ROLE_LABEL + "=helper",
+                           "--format", "{{.Names}}", timeout=15).stdout
+        return [ln.strip() for ln in out_names.splitlines() if ln.strip()]
+
+    def inspect_helper(name):
+        res = docker("inspect", name, timeout=15, required=False)
+        if res.returncode != 0:
+            stderr = (res.stderr or "").strip()
+            if "No such object" in stderr or "No such container" in stderr or not stderr:
+                return None
+            raise RuntimeError("docker inspect " + name + ": " + stderr)
+        parsed = json.loads(res.stdout)
+        return parsed[0] if parsed else None
+
+    def is_owned_helper_info(info, expected_name):
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        actual_name = (info.get("Name") or "").lstrip("/")
+        return (actual_name == expected_name
+                and actual_name.startswith(helper_prefix)
+                and info.get("Image") == images["runner"]["id"]
+                and labels.get(RUN_ID_LABEL) == run_id
+                and labels.get(ROLE_LABEL) == "helper")
+
+    def cleanup_helpers():
+        errors = []
+        cleaned = []
+        candidates = set(active_helpers)
+        try:
+            candidates.update(list_owned_helpers())
+        except Exception as exc:
+            errors.append("helper inventory failed: " + str(exc))
+        for name in sorted(candidates):
+            if not name.startswith(helper_prefix):
+                errors.append("unexpected non-owned helper candidate: " + name)
+                continue
+            try:
+                info = inspect_helper(name)
+                if info is None:
+                    active_helpers.discard(name)
+                    continue
+                if not is_owned_helper_info(info, name):
+                    errors.append("helper ownership mismatch: " + name)
+                    continue
+                cid = info["Id"]
+                if (info.get("State") or {}).get("Running"):
+                    stopped = docker("stop", "--time", "5", cid, timeout=15, required=False)
+                    if stopped.returncode != 0:
+                        docker("kill", cid, timeout=15, required=False)
+                # Remove non-running helper if --rm did not already reap it.
+                docker("rm", "--force", "--volumes", cid, timeout=15, required=False)
+                after = inspect_helper(name)
+                if after is not None and (after.get("State") or {}).get("Running"):
+                    errors.append("owned helper still running after cleanup: " + name)
+                else:
+                    active_helpers.discard(name)
+                    cleaned.append(name)
+            except Exception as exc:
+                errors.append("helper cleanup " + name + ": " + str(exc))
+        remaining_running = []
+        verification_ok = False
+        try:
+            still_present = list_owned_helpers()
+            for name in sorted(set(still_present) | set(active_helpers)):
+                info = inspect_helper(name)
+                if info is not None and (info.get("State") or {}).get("Running"):
+                    remaining_running.append(name)
+            verification_ok = True
+        except Exception as exc:
+            errors.append("helper post-cleanup verification failed: " + str(exc))
+        if remaining_running:
+            errors.append("owned helpers still running: " + ", ".join(remaining_running))
+        verified = verification_ok and not remaining_running and not errors
+        return {"verified": verified, "helpers_launched": helper_seq,
+                "cleaned": cleaned, "remaining_running": remaining_running, "errors": errors}
 
     def collect(role):
         data = out / ("broker-data" if role == "broker" else "outbox-data")
@@ -263,12 +366,12 @@ def execute(args, out):
                 'echo "===MEM==="; cat "$dir/memory.stat"; '
                 'echo "===DF==="; df -Pk /'
             )
-            raw = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
-                         "--cgroupns=host", "--pid", "container:" + names["broker"],
-                         "--network", "none", "--read-only",
-                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                         "--entrypoint", "sh", "--env", "TARGET_CID=" + cid,
-                         images["runner"]["id"], "-c", script).stdout
+            raw = run_helper("cgroup", "--platform", "linux/amd64", "--pull", "never",
+                             "--cgroupns=host", "--pid", "container:" + names["broker"],
+                             "--network", "none", "--read-only",
+                             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                             "--entrypoint", "sh", "--env", "TARGET_CID=" + cid,
+                             images["runner"]["id"], "-c", script).stdout
             parsed = parse_cgroup_memory_sample(raw, cid, 512 * MIB)
             return {"anonymous_bytes": parsed["anonymous_bytes"],
                     "file_cache_bytes": parsed["file_cache_bytes"],
@@ -290,6 +393,8 @@ def execute(args, out):
         # Register the unique name before a Docker RPC can time out after creation.
         started.append("broker")
         docker("run", *limits, "--name", names["broker"], "--network-alias", "broker",
+               "--label", RUN_ID_LABEL + "=" + run_id,
+               "--label", ROLE_LABEL + "=broker",
                "--mount", "type=bind,src=" + str(out / "broker-data") + ",dst=/data",
                "--env", "MQLITE_TOKENS", "--env", "MQLITE_MONITOR_TOKENS",
                "--env", "MQLITE_METRICS=on", "--env", "MQLITE_SYNC=FULL",
@@ -304,14 +409,14 @@ def execute(args, out):
         def scrape_metrics():
             # Broker is minimal FROM scratch; scrape over the isolated internal Docker
             # network using an unprivileged read-only helper from the verified runner image.
-            metrics = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
-                             "--network", run_id, "--read-only",
-                             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                             "--entrypoint", "sh", "--env", "MQLITE_TOKEN",
-                             images["runner"]["id"], "-c",
-                             'wget -q -O - --header "Authorization: Bearer $MQLITE_TOKEN" '
-                             'http://broker:6754/metrics',
-                             env=dict(env, MQLITE_TOKEN=monitor_token)).stdout
+            metrics = run_helper("metrics", "--platform", "linux/amd64", "--pull", "never",
+                                 "--network", run_id, "--read-only",
+                                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                 "--entrypoint", "sh", "--env", "MQLITE_TOKEN",
+                                 images["runner"]["id"], "-c",
+                                 'wget -q -O - --header "Authorization: Bearer $MQLITE_TOKEN" '
+                                 'http://broker:6754/metrics',
+                                 env=dict(env, MQLITE_TOKEN=monitor_token)).stdout
             require("mqlite_rpc_duration_seconds_bucket" in metrics, "RPC histogram scrape missing")
             return metrics
 
@@ -329,14 +434,14 @@ def execute(args, out):
             # Enabling metrics on the API listener must never enable anonymous
             # scrapes. Test both missing and invalid credentials before load starts.
             for auth in ("", "invalid-" + monitor_token):
-                result = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
-                                "--network", run_id, "--read-only",
-                                "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                                "--entrypoint", "sh", "--env", "MQLITE_TOKEN",
-                                images["runner"]["id"], "-c",
-                                'wget -S -O /dev/null --header "Authorization: Bearer $MQLITE_TOKEN" '
-                                'http://broker:6754/metrics 2>&1 | grep -q " 401 "',
-                                env=dict(env, MQLITE_TOKEN=auth), required=False)
+                result = run_helper("metrics-auth", "--platform", "linux/amd64", "--pull", "never",
+                                    "--network", run_id, "--read-only",
+                                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                                    "--entrypoint", "sh", "--env", "MQLITE_TOKEN",
+                                    images["runner"]["id"], "-c",
+                                    'wget -S -O /dev/null --header "Authorization: Bearer $MQLITE_TOKEN" '
+                                    'http://broker:6754/metrics 2>&1 | grep -q " 401 "',
+                                    env=dict(env, MQLITE_TOKEN=auth), required=False)
                 require(result.returncode == 0, "metrics accepted missing or invalid credentials")
 
         deadline = time.monotonic() + 45
@@ -364,14 +469,16 @@ def execute(args, out):
         finally:
             if broker_bin.exists():
                 broker_bin.unlink()
-        metadata["runner_binary_sha256"] = docker("run", "--rm", "--platform", "linux/amd64", "--pull", "never",
-                                                  "--network", "none", "--entrypoint", "sha256sum",
-                                                  images["runner"]["id"], "/usr/local/bin/soak").stdout.split()[0]
+        metadata["runner_binary_sha256"] = run_helper("runner-sha", "--platform", "linux/amd64", "--pull", "never",
+                                                      "--network", "none", "--entrypoint", "sha256sum",
+                                                      images["runner"]["id"], "/usr/local/bin/soak").stdout.split()[0]
         metadata["phase"] = "running"
         save(out / "provenance.json", metadata)
         started.append("runner")
         runner_started = time.monotonic()
         docker("run", *limits, "--name", names["runner"],
+               "--label", RUN_ID_LABEL + "=" + run_id,
+               "--label", ROLE_LABEL + "=runner",
                "--mount", "type=bind,src=" + str(out / "outbox-data") + ",dst=/data",
                "--mount", "type=bind,src=" + str(out) + ",dst=/evidence",
                "--env", "MQLITE_TOKEN", images["runner"]["id"],
@@ -471,6 +578,12 @@ def execute(args, out):
         # removal is an explicit later cleanup, not part of the acceptance verdict.
         primary_error = sys.exc_info()[1]
         cleanup_errors = []
+        metadata["active_helpers_at_stop"] = sorted(active_helpers)
+        helper_cleanup = cleanup_helpers()
+        metadata["helper_cleanup"] = helper_cleanup
+        cleanup_errors.extend(helper_cleanup["errors"])
+        if not helper_cleanup["verified"] and not helper_cleanup["errors"]:
+            cleanup_errors.append("owned helper container cleanup unverified")
         for role in reversed(started):
             try:
                 stopped = docker("stop", "--time", "30", names[role], required=False)

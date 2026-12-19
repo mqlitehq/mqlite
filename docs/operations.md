@@ -444,8 +444,8 @@ lease to expire), and verify every queue reports `locked=0`. Do not use an older
 local CLI for inspection or vacuum during a maintenance window that still has live
 tokens.
 
-Chunked `ReceiveAndDelete + AttemptID` receipts (introduced on schema token `7`
-after v0.4.3) are written whenever a full serialized receipt exceeds `4,500,000`
+Chunked `ReceiveAndDelete + AttemptID` receipts (introduced in v0.4.4 on schema
+token `7`) are written whenever a full serialized receipt exceeds `4,500,000`
 bytes — including multi-message local SQLite batches (for example, four 1 MiB
 messages) as well as oversized single messages on remote stores. Although
 `schemaVersion` stays `7` and a v0.4.3 binary can still open the database, the

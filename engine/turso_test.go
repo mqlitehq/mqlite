@@ -1771,6 +1771,33 @@ func TestTursoReceiveAndDeleteChunkedReceiptReplay(t *testing.T) {
 			t.Fatalf("after lost COMMIT ack: len=%d err=%v, want 0 and ErrOutcomeUnknown", len(got), err)
 		}
 
+		// Independently verify via the separate direct connection before retrying
+		// that the first COMMIT genuinely landed on real Turso (chunked receipt
+		// persisted, seqs[0] removed, and untouched tail seqs[1] still active with
+		// delivery_count=0), ruling out a pre-COMMIT failure that merely redelivered.
+		var committedAttempts int
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM receive_attempts WHERE queue=?`, qLost).Scan(&committedAttempts); err != nil {
+			t.Fatalf("pre-replay attempt count: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if committedAttempts < 3 {
+			t.Fatalf("pre-replay attempt rows=%d, want >=3 (manifest + >=2 chunks committed before lost ack)", committedAttempts)
+		}
+		var remCount, remDC int
+		var remID int64
+		var remState string
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE queue=?`, qLost).Scan(&remCount); err != nil {
+			t.Fatalf("pre-replay remaining count: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if remCount != 1 {
+			t.Fatalf("pre-replay remaining messages=%d, want 1 (seqs[0] deleted by first COMMIT)", remCount)
+		}
+		if err := e.db.sql.QueryRowContext(ctx, `SELECT id, state, delivery_count FROM messages WHERE queue=?`, qLost).Scan(&remID, &remState, &remDC); err != nil {
+			t.Fatalf("pre-replay remaining row: %v", describeError(err, time.Now().UnixMilli()).Category)
+		}
+		if remID != seqs[1] || remState != "active" || remDC != 0 {
+			t.Fatalf("pre-replay tail row=(id=%d state=%q dc=%d), want (id=%d state=\"active\" dc=0)", remID, remState, remDC, seqs[1])
+		}
+
 		// Caller retries with the exact same AttemptID -> recovers full oversized message from real Turso.
 		rep, err := ep.Receive(ctx, qLost, ReceiveOptions{MaxMessages: 1, Mode: ReceiveAndDelete, AttemptID: attLost})
 		if err != nil {
