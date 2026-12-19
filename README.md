@@ -26,9 +26,10 @@ ordering, topics — in a single pure-Go binary (no CGO).
 > and must not be deployed. v0.4.0 and later carry its retraction directive.
 
 > **Documentation scope:** this README documents released v0.4.3 behavior and
-> follows `main` for later documentation corrections. Use the
+> follows `main` (which is preparing the unreleased `v0.4.4` candidate; see
+> [CHANGELOG.md](CHANGELOG.md)) for later documentation updates. Use the
 > [tagged documentation](https://github.com/mqlitehq/mqlite/tree/v0.4.3/docs)
-> for the exact release snapshot.
+> for the exact published release snapshot.
 > Changes are listed in [CHANGELOG.md](CHANGELOG.md). Lease-preserving
 > startup, cross-invocation local CLI settlement, coordinated broker shutdown,
 > the broker time header, and the revised managed Receiver retry and renewal

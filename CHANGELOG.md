@@ -12,6 +12,12 @@ upgrade notes before replacing a broker.
 
 ## Unreleased
 
+## v0.4.4 — Unreleased
+
+Release candidate in progress on `main` (not yet tagged or published; the
+current published release remains `v0.4.3`). Preserves schema token `7` and
+default port `6754`.
+
 ### Build and operational tooling
 
 - Switch the container runtime stage (`Dockerfile`) to minimal `FROM scratch`
