@@ -1,16 +1,18 @@
 # Production operations
 
-This runbook documents released v0.4.3 behavior (port 6754, schema token 7) and
-follows `main` for later documentation corrections. Use the
+This runbook documents the v0.4.4 release target on `main` (port 6754, schema
+token 7). Use the
+[v0.4.4 runbook](https://github.com/mqlitehq/mqlite/blob/v0.4.4/docs/operations.md)
+for the v0.4.4 snapshot once tagged, the
 [v0.4.3 runbook](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/operations.md)
-for the exact release snapshot.
-Use the [v0.4.2 runbook](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/operations.md)
+for an installed v0.4.3 broker, or the
+[v0.4.2 runbook](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/operations.md)
 when operating that binary. In particular, lease-preserving startup and local
 maintenance, coordinated broker shutdown, and the revised managed Receiver
-behavior below are included in v0.4.3; see [CHANGELOG.md](../CHANGELOG.md).
+behavior below are included in v0.4.3 and later; see [CHANGELOG.md](../CHANGELOG.md).
 v0.3.3 is withdrawn and
 unsupported; its public assets and exact image remain available for forensic or
-compatibility inspection and must not be deployed. v0.4.3 retains v0.4.0's
+compatibility inspection and must not be deployed. v0.4.4 retains v0.4.0's
 retraction of v0.3.3. Upgrading from v0.3.2 or another schema-5 release
 requires a fresh database as described below.
 Runtime-managed access keys require v0.3.1; v0.3.0 supports configured tokens only.
@@ -119,7 +121,7 @@ restore test.
 ## Graceful broker shutdown
 
 The coordinated shutdown and lease-preserving restart contract below requires
-v0.4.3; an installed v0.4.2 broker does not provide these guarantees.
+v0.4.3 or later; an installed v0.4.2 broker does not provide these guarantees.
 It also does not drain application consumers. Canceling `Receiver.Run` cancels
 its in-flight handler contexts. `Run` still waits for handlers, renewal shutdown
 and settlement to return, including up to 30 seconds of terminal confirmation
@@ -232,7 +234,7 @@ shutdown behavior does not make overlapping brokers safe.
 
 ## Consumer stops and host interruptions
 
-These boundaries describe released v0.4.3 and both Go clients' managed
+These boundaries describe v0.4.4 (and v0.4.3) and both Go clients' managed
 `Receiver.Run`. The SDK does not install process signal handlers. The host
 application decides how SIGINT/SIGTERM, stdin EOF, and platform grace periods
 affect its contexts; `Consumer.Shutdown` and a stop-admission-then-drain API are

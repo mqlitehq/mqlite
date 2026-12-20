@@ -1,15 +1,15 @@
 # Turso / libSQL: concurrency & embedded replicas (MQLITE-4)
 
-This guide on `main` covers released v0.4.3 behavior **plus unreleased `main`
-remote pipeline changes** (four-tier write admission, `503 unavailable` /
-`ErrUnavailable` classification, 1-RTT fast paths, write-group coalescing,
-bounded remote Peek-Lock batching, and per-member expired-lease isolation in
-the managed Go `Receiver`). Use the
+This guide documents the v0.4.4 release target on `main` (including four-tier
+write admission, `503 unavailable` / `ErrUnavailable` classification, 1-RTT
+fast paths, write-group coalescing, bounded remote Peek-Lock batching, and
+per-member expired-lease isolation in the managed Go `Receiver`). Use the
+[v0.4.4 Turso guide](https://github.com/mqlitehq/mqlite/blob/v0.4.4/docs/turso.md)
+for the v0.4.4 snapshot once tagged, the
 [v0.4.3 Turso guide](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/turso.md)
-for the exact v0.4.3 release snapshot, or the
+for an installed v0.4.3 broker, or the
 [v0.4.2 Turso guide](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/turso.md)
-for v0.4.2; see [CHANGELOG.md](../CHANGELOG.md) for what is released versus
-unreleased on `main`.
+for v0.4.2; see [CHANGELOG.md](../CHANGELOG.md) for version-specific changes.
 
 MQLite runs the same engine on a local SQLite file or a remote
 [Turso](https://turso.tech)/libSQL database — set `MQLITE_DB=libsql://<db>.turso.io`
@@ -68,14 +68,14 @@ database. What differs between storage modes is the connection pool:
 
 A small remote pool is safe within that one MQLite process because the Turso
 primary serializes writes across its connections; this does not make two brokers
-or embedded `Engine` instances safe. On `main` (unreleased; not in v0.4.3),
+or embedded `Engine` instances safe. In v0.4.4+ (not present in v0.4.3),
 mutations inside one remote `Engine` are admitted through a four-tier bounded
 single-writer FIFO (`renew > urgent > normal > background`, default waiter cap
 `1024`) so concurrent callers do not collide with each other on `SQLITE_BUSY`
 across HTTP round trips while ordinary read snapshots (`Peek`, `Stats`,
 `Observe`, `ListSubscriptionsWithOptions`, and read-only empty-queue/maintenance
 probes) stay off the write queue on the remaining pool connections. Over
-`libsql://` (HTTP Hrana) on `main`:
+`libsql://` (HTTP Hrana) in v0.4.4+:
 
 - **Idle maintenance and empty `Receive` polls** (including managed `Receiver`
   polls with `AttemptID`) run an indexed read-only storage probe first and
@@ -144,7 +144,7 @@ probes) stay off the write queue on the remaining pool connections. Over
   per-caller error, dedup-conflict, and cancellation isolation. Within the
   bounded pipeline window, remote send latency and write round trips stay
   sub-linear with concurrency rather than scaling as `O(N * RTT)`.
-- **Backpressure and confirmed pre-COMMIT contention** (`main`, unreleased)
+- **Backpressure and confirmed pre-COMMIT contention** (v0.4.4+)
   surface as `ErrUnavailable` (HTTP `503 unavailable` with `Retry-After: 1`),
   distinct from `ErrOutcomeUnknown` (HTTP `503 outcome_unknown` when a write may
   have committed).

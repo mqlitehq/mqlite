@@ -245,18 +245,17 @@ sends one unique 256-byte body, receives and verifies that exact body, then
 completes it before starting the next cycle. This keeps the live message working
 set bounded while exercising normal background maintenance.
 
-The four logical lanes share a fixed admission limit of one harness database
-call in flight (`foreground_max_in_flight=1` in `metadata.json`). Their initial
-starts use nominal 0, 250, 500 and 750 ms offsets, recorded as a 250 ms lane-start
-stagger in the metadata. Against the four-connection remote pool, this avoids a
-synchronized startup burst and keeps foreground call demand below the pool limit,
-providing headroom for normal background maintenance. The profile is deliberately
-a sustainable stability and trend load. It is not a capacity test, and its
-throughput must not be read as the backend's maximum.
+The four lanes and the monitoring queries (`Stats` and settlement-receipt
+counts) share a limit of four concurrent database calls. The harness records
+this limit as `foreground_max_in_flight=4` in `metadata.json`. It staggers
+lane starts by 250 ms (nominal offsets of 0, 250, 500 and 750 ms) to spread
+out the initial calls.
 
-The admission limit applies only to calls made by the harness. Engine background
-workers bypass it, and it does not reserve the Turso primary's serialized write
-lock.
+The limit matches the remote pool's four connections. Engine background
+workers bypass the harness limit but share the pool. The harness reserves
+neither a connection for maintenance nor the Turso primary's write lock.
+Use throughput to track stability and trends under this workload. It does
+not measure the backend's maximum capacity.
 
 Choose 2, 10 or 30 minutes when dispatching the workflow. Start with 2 minutes to
 verify credentials, cleanup and evidence collection; use 30 minutes for the
@@ -271,6 +270,11 @@ per-lane and overall cycles/s; Send, Receive, Complete and end-to-end p50/p95/p9
 and maximum latency; empty/error counts; queue backlog; settlement-receipt
 counts; storage outcomes and retries; pool waits; background-maintenance pass
 state; Go heap, RSS, goroutines, GC and process CPU where the runner exposes them.
+
+Each window lists only storage operations with calls or retries during that
+window. For example, a minute with no transaction calls or retries omits
+`transaction` from `storage.operations`.
+
 The maintenance snapshot is copied from process memory and does not issue an
 additional remote database query. `metadata.json`, `windows.jsonl`,
 `summary.json`, `summary.md` and the test log are retained for 14 days. Errors,

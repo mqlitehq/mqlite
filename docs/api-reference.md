@@ -6,18 +6,19 @@ construction. This document is generated from the wire contract in
 [`wire/wire.go`](../wire/wire.go) (the single source of truth shared by the broker
 and the Go SDK, so the two can't drift) and the server's error mapping.
 
-This reference on `main` documents released v0.4.3 behavior **plus unreleased
-`main` additions** (clearly marked below and summarized in
+This reference documents the v0.4.4 release target on `main` (see
 [CHANGELOG.md](../CHANGELOG.md), including remote write-admission / pre-COMMIT
 `503 unavailable` classification, `X-Mqlite-Server-Elapsed-Ms`, bounded remote
 Peek-Lock batching, and updated managed `Receiver` lease handling). Use the
+[v0.4.4 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.4/docs/api-reference.md)
+for the v0.4.4 snapshot once tagged, the
 [v0.4.3 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/api-reference.md)
-for the exact v0.4.3 release snapshot, or the
+for an installed v0.4.3 broker, or the
 [v0.4.2 reference](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/api-reference.md)
 for that installed broker. The broker time header, revised Go managed Receiver
 retry and renewal behavior, 1-second through 1-hour queue lock-duration bounds,
 lease-preserving startup, and coordinated shutdown responses are included in
-v0.4.3. v0.3.3 is withdrawn and unsupported; use the documentation in the
+v0.4.3 and later. v0.3.3 is withdrawn and unsupported; use the documentation in the
 v0.3.2 tag when working with its smaller management surface.
 
 Every RPC body must be exactly one non-null JSON object, including operations
@@ -98,7 +99,7 @@ reasonable (they count toward the JSON request you send, not toward the body cap
 | retained subscriptions | 10,000 active + deleting | `MQLITE_MAX_SUBSCRIPTIONS` (serve) / `Options.MaxSubscriptions` or `WithMaxSubscriptions` (embedded) |
 | filter `expr` source | capped length + AST node count | internal (see [concepts.md](concepts.md#subscription-filters-expr)) |
 
-v0.4.3 applies a 32 MiB serialization-accounting threshold to
+v0.4.3 and later apply a 32 MiB serialization-accounting threshold to
 new Peek, Receive, and ReceiveDeferred batches. The accounting includes message
 bodies, base64 expansion, JSON escaping and metadata. The engine returns the
 message that reaches the threshold, then stops before claiming another one;
@@ -443,7 +444,7 @@ is terminal. Renew and settlement use separate retry policies.
   `receive_attempt_id` (string, optional idempotency key —
   a Peek-Lock retry replays the same batch while all saved leases remain valid;
   Receive-and-Delete replays its tokenless saved response).
-  On a remote Turso/libSQL broker (`main`, unreleased), Peek-Lock `Receive` uses
+  On a remote Turso/libSQL broker (v0.4.4+), Peek-Lock `Receive` uses
   a bounded fast path of up to 16 messages per storage write round trip (with
   one read-only probe first for batch, send-first, or `receive_attempt_id`
   retry calls, and direct 1-RTT writes for single-message / `strict_fifo`
@@ -1091,7 +1092,7 @@ status. A `not_found` response may add an optional `resource` discriminator
 | 429 | `resource_exhausted` | the active plus deleting subscription capacity is full (`mqlite.ErrSubscriptionLimit`) |
 | 413 | `message_too_large` | a message body over `MaxMessageBytes` (default 1 MiB), or request decoding that exceeds `server.MaxBodyBytes` (default 32 MiB) |
 | 499 | `canceled` | the request context was canceled. A managed Receiver whose own context is still live treats a received 499 as transient and retries the same Receive attempt. Caller cancellation stops Receive retries and cancels handler contexts; `Run` still joins active handlers, renewals, and bounded cleanup settlement before returning. See [consumer stop boundaries](operations.md#consumer-stops-and-host-interruptions). |
-| 503 | `unavailable` | temporary broker unavailability where no write was committed (`mqlite.ErrUnavailable`): graceful broker drain fencing a `Receive` before its first claim round (v0.4.3+), plus remote write admission backpressure and confirmed pre-COMMIT/pre-execution contention exhaustion (`main`, unreleased — v0.4.3 returned `500 internal` on exhausted pre-COMMIT contention). The response includes `Retry-After: 1` (also exposed to browser code when CORS is enabled). Callers may retry with backoff; for `Receive`, retry with the **same** `receive_attempt_id`, because this request may itself be replaying a claim whose earlier response was lost. A long poll that had already completed a confirmed empty round instead wakes with `200` and an empty `messages` list. |
+| 503 | `unavailable` | temporary broker unavailability where no write was committed (`mqlite.ErrUnavailable`): graceful broker drain fencing a `Receive` before its first claim round (v0.4.3+), plus remote write admission backpressure and confirmed pre-COMMIT/pre-execution contention exhaustion (v0.4.4+ — v0.4.3 returned `500 internal` on exhausted pre-COMMIT contention). The response includes `Retry-After: 1` (also exposed to browser code when CORS is enabled). Callers may retry with backoff; for `Receive`, retry with the **same** `receive_attempt_id`, because this request may itself be replaying a claim whose earlier response was lost. A long poll that had already completed a confirmed empty round instead wakes with `200` and an empty `messages` list. |
 | 503 | `outcome_unknown` | a remote (Turso/libSQL) write lost its commit acknowledgement — it **may or may not** have applied. **Do not blindly retry**; reconcile messages by `message_id`/dedup, or key operations by their retained public key ID (`mqlite.ErrOutcomeUnknown`). Only occurs against a remote store, never a local file/`:memory:`. |
 | 500 | `internal` | unexpected server error |
 

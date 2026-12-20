@@ -3,10 +3,10 @@
 # mqlite
 
 [![CI](https://github.com/mqlitehq/mqlite/actions/workflows/ci.yml/badge.svg)](https://github.com/mqlitehq/mqlite/actions/workflows/ci.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/mqlitehq/mqlite@v0.4.3.svg)](https://pkg.go.dev/github.com/mqlitehq/mqlite@v0.4.3)
+[![Go Reference](https://pkg.go.dev/badge/github.com/mqlitehq/mqlite@v0.4.4.svg)](https://pkg.go.dev/github.com/mqlitehq/mqlite@v0.4.4)
 [![Go Report Card](https://goreportcard.com/badge/github.com/mqlitehq/mqlite)](https://goreportcard.com/report/github.com/mqlitehq/mqlite)
 [![codecov](https://codecov.io/gh/mqlitehq/mqlite/branch/main/graph/badge.svg)](https://codecov.io/gh/mqlitehq/mqlite)
-[![Release: v0.4.3](https://img.shields.io/badge/release-v0.4.3-green)](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3)
+[![Release: v0.4.4](https://img.shields.io/badge/release-v0.4.4-green)](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
 [![Go](https://img.shields.io/github/go-mod/go-version/mqlitehq/mqlite)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -18,18 +18,20 @@ ordering, topics — in a single pure-Go binary (no CGO).
 > Start in-process (with same-DB transactional enqueue), and upgrade to a
 > network broker with one line when you outgrow it.
 
-> **Current release:** [v0.4.3](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3)
-> is published with binary archives, checksums and a multi-architecture container
-> image. Production examples use v0.4.3 or `ghcr.io/mqlitehq/mqlite:0.4.3`. v0.3.3 is withdrawn
+> **Release target:** this source prepares [v0.4.4](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
+> with binary archives, checksums and a multi-architecture container
+> image. Confirm the tag and assets on [Releases](https://github.com/mqlitehq/mqlite/releases)
+> before installing. Production examples target v0.4.4 or `ghcr.io/mqlitehq/mqlite:0.4.4`. v0.3.3 is withdrawn
 > and unsupported; its
 > public assets remain available only for forensic or compatibility inspection
 > and must not be deployed. v0.4.0 and later carry its retraction directive.
 
-> **Documentation scope:** this README documents released v0.4.3 behavior and
-> follows `main` (which is preparing the unreleased `v0.4.4` candidate; see
-> [CHANGELOG.md](CHANGELOG.md)) for later documentation updates. Use the
-> [tagged documentation](https://github.com/mqlitehq/mqlite/tree/v0.4.3/docs)
-> for the exact published release snapshot.
+> **Documentation scope:** this README documents the v0.4.4 release target on
+> `main` (see [CHANGELOG.md](CHANGELOG.md)). Use the
+> [tagged documentation](https://github.com/mqlitehq/mqlite/tree/v0.4.4/docs)
+> for the v0.4.4 snapshot once tagged, or the
+> [v0.4.3 docs](https://github.com/mqlitehq/mqlite/tree/v0.4.3/docs) for an
+> installed v0.4.3 binary.
 > Changes are listed in [CHANGELOG.md](CHANGELOG.md). Lease-preserving
 > startup, cross-invocation local CLI settlement, coordinated broker shutdown,
 > the broker time header, and the revised managed Receiver retry and renewal
@@ -42,11 +44,10 @@ ordering, topics — in a single pure-Go binary (no CGO).
 > See the [consumer stop and interruption boundaries](docs/operations.md#consumer-stops-and-host-interruptions)
 > before wiring process signals to `Run` cancellation.
 
-> **Release qualification:** v0.4.3 uses maintainer-approved bounded verification.
-> The planned 24/48-hour acceptance and eight spaced Turso windows were not
-> completed. See the [release notes](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3)
-> for the verified scope, and [verify an installation](docs/deployment.md#verify-the-published-release)
-> before deploying it.
+> **Release qualification:** see the [v0.4.4 release notes](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
+> for the completed verification scope and evidence links before deploying, and
+> [verify an installation](docs/deployment.md#verify-the-published-release)
+> against its published checksums and container digest.
 
 ## Goal
 
@@ -344,7 +345,7 @@ this automatically.
 Remote-only applications that need a lower source floor can use the official
 [MQLite Remote Client for Go](https://github.com/mqlitehq/mqlite-go), whose
 module path remains `github.com/mqlitehq/mqlite-go`
-(`go get github.com/mqlitehq/mqlite-go@v0.1.2`). It supports Go 1.13 and uses
+(`go get github.com/mqlitehq/mqlite-go@v0.1.3`). It supports Go 1.13 and uses
 only the standard library: it does not link SQLite, libSQL/Turso, CGO, or this
 main module. Keep using `github.com/mqlitehq/mqlite` for embedded queues,
 transactional outbox, canonical `Observe`, or managed access-key administration.
@@ -625,19 +626,24 @@ throughput, memory, and disk methodology and numbers:
 
 ## Status
 
-The current published release is **v0.4.3** (port 6754, schema token 7).
-Its [release page](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3)
-contains the platform archives and checksums.
-The production image example is `ghcr.io/mqlitehq/mqlite:0.4.3`. v0.3.3 is
+This source prepares **v0.4.4** (port 6754, schema token 7).
+Confirm its tag, platform archives, checksums, container digest, and
+qualification scope on the
+[v0.4.4 release page](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
+before deploying.
+The production image target is `ghcr.io/mqlitehq/mqlite:0.4.4`. v0.3.3 is
 withdrawn and unsupported; its public
 assets and exact image remain available for forensic or compatibility inspection
 and must not be deployed. v0.4.0 and later carry its retraction directive.
 
-v0.4.3 preserves schema token 7 and needs no database rebuild when upgrading from
-v0.4.1 or v0.4.2. It preserves live leases on ordinary reopen and requires
-`WithBrokerMode` before programmatic `Serve`; the CLI selects that mode itself.
-Review the [upgrade and rollback procedure](docs/operations.md#upgrade-and-rollback)
-for consumer shutdown, receive-attempt expiry and downgrade requirements.
+v0.4.4 preserves schema token 7 and needs no database rebuild when upgrading from
+v0.4.1, v0.4.2, or v0.4.3. It preserves live leases on ordinary reopen, requires
+`WithBrokerMode` before programmatic `Serve` (the CLI selects that mode itself),
+and introduces minimal `FROM scratch` container images, remote Turso write
+admission (`503 unavailable` / `ErrUnavailable`), and chunked `ReceiveAndDelete`
+receipts. Review the [upgrade and rollback procedure](docs/operations.md#upgrade-and-rollback)
+for consumer shutdown, receive-attempt expiry, and chunked-receipt downgrade
+requirements before rolling back to v0.4.3.
 
 v0.4.2 is a schema-compatible patch over v0.4.1. Broker-wide `listen` keys can
 provision or update subscriptions and test filters; complete inventory and both

@@ -1,8 +1,10 @@
 # CLI reference (`mqlite`)
 
-This reference documents released v0.4.3 behavior and follows `main` for later
-documentation corrections. Use the [v0.4.3 CLI reference](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/cli.md)
-for the exact release snapshot. Cross-invocation
+This reference documents the v0.4.4 release target on `main`. Use the
+[v0.4.4 CLI reference](https://github.com/mqlitehq/mqlite/blob/v0.4.4/docs/cli.md)
+for the v0.4.4 snapshot once tagged, or the
+[v0.4.3 CLI reference](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/cli.md)
+for an installed v0.4.3 binary. Cross-invocation
 local settlement and lease-preserving maintenance below are not included in
 v0.4.2; use the [CLI reference at that tag](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/cli.md)
 for that installed binary. See [CHANGELOG.md](../CHANGELOG.md).
