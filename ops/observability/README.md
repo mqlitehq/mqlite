@@ -14,9 +14,9 @@ explicitly `linux/amd64`.
 An ARM host uses Docker's emulation; this does not benchmark native ARM performance.
 
 Use the matching release checkout so the broker, dashboard and rules come from the
-same source. This example uses released v0.4.3 with schema token 7; its
-[release page](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3) provides
-the archives, checksums and qualification limits.
+same source. This example targets v0.4.4 with schema token 7; confirm the tag,
+archives, checksums and qualification scope on its
+[release page](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4) before use.
 
 Stop the v0.3.2 starter before launching this stack because both versions publish
 the same loopback ports. From its old checkout, run `docker compose down` in
@@ -34,7 +34,7 @@ data with the matching old binary; the schema-7 broker cannot open it.
 ```sh
 git clone https://github.com/mqlitehq/mqlite.git
 cd mqlite
-git checkout v0.4.3
+git checkout v0.4.4
 cd ops/observability
 python3 init.py
 docker compose up --build -d

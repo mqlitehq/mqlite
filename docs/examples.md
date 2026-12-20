@@ -1,8 +1,10 @@
 # Examples
 
-These examples cover released v0.4.3 behavior and follow `main` for later
-documentation corrections. Use the [v0.4.3 examples](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/examples.md)
-for the exact release snapshot. For an installed
+These examples cover the v0.4.4 release target on `main`. Use the
+[v0.4.4 examples](https://github.com/mqlitehq/mqlite/blob/v0.4.4/docs/examples.md)
+for the v0.4.4 snapshot once tagged, or the
+[v0.4.3 examples](https://github.com/mqlitehq/mqlite/blob/v0.4.3/docs/examples.md)
+for an installed v0.4.3 release. For an installed
 v0.4.2 release, use the [examples at that tag](https://github.com/mqlitehq/mqlite/blob/v0.4.2/docs/examples.md);
 see [CHANGELOG.md](../CHANGELOG.md) for version-specific behavior changes.
 
@@ -144,7 +146,7 @@ concurrency.
 
 The core calls in this example also work with MQLite Remote Client for Go, the
 standard-library-only, remote-only companion module. Install
-`github.com/mqlitehq/mqlite-go@v0.1.2` and change the import to
+`github.com/mqlitehq/mqlite-go@v0.1.3` and change the import to
 `mqlite "github.com/mqlitehq/mqlite-go"`. Its source floor is Go 1.13. Use the
 main module shown below when the same application also needs embedded mode,
 `Observe`, or managed access-key administration.

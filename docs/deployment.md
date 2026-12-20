@@ -48,10 +48,10 @@ and error reference: [api-reference.md](api-reference.md).
 ## Docker / GHCR
 
 > **Version and upgrade compatibility.**
-> The published release is **v0.4.3**, with default port **6754** and
-> schema token **7**. Its [release page](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3)
-> contains the platform archives, checksums and qualification limits. The examples
-> below use that exact version. v0.3.3 is withdrawn, unsupported, and retracted by
+> This source targets **v0.4.4**, with default port **6754** and
+> schema token **7**. Confirm its tag, archives, checksums and qualification
+> scope on the [v0.4.4 release page](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
+> before using the exact v0.4.4 binary or image in these examples. v0.3.3 is withdrawn, unsupported, and retracted by
 > v0.4.0 and later; its public assets and exact image remain available for
 > forensic or compatibility inspection and must not be deployed.
 >
@@ -71,21 +71,21 @@ remain `manage` operations. Browser root requests that explicitly prefer HTML
 enter the enabled console, while curl and JSON clients retain the discovery
 response. The wire contract is unchanged and no database rebuild is required.
 
-The published image is multi-arch (amd64 + arm64). To run that version:
+The target image is multi-arch (amd64 + arm64); confirm publication before running:
 
 ```bash
-# Published v0.4.3, default port 6754
+# v0.4.4 release target, default port 6754
 docker run -d --name mqlite -p 6754:6754 \
   -v mqlite-data:/data \
   -e MQLITE_DB=file:/data/mq.db \
   -e MQLITE_TOKENS=mqk_prod_CHANGEME \
   -e MQLITE_MONITOR_TOKENS=mqk_monitor_CHANGEME \
   -e MQLITE_SYNC=FULL \
-  ghcr.io/mqlitehq/mqlite:0.4.3
+  ghcr.io/mqlitehq/mqlite:0.4.4
 ```
 
 - The named volume `mqlite-data` persists the SQLite file across restarts.
-- Pin exact `0.4.3` in production. Images `>= 0.3.0` listen on `6754`;
+- Pin exact `0.4.4` in production. Images `>= 0.3.0` listen on `6754`;
   **`0.2.x` and earlier listen on `8080`**.
 - Verify: `curl http://localhost:6754/` (discovery card) and `/healthz`. Metrics is
   disabled by default. For a private broker or an ingress that blocks public
@@ -110,7 +110,7 @@ app            = "your-mqlite"
 primary_region = "sin"            # pick a region near you
 
 [build]
-  image = "ghcr.io/mqlitehq/mqlite:0.4.3"   # exact published version
+  image = "ghcr.io/mqlitehq/mqlite:0.4.4"   # exact release-target image
 
 [env]
   MQLITE_DB = "file:/data/mq.db"            # SQLite on the persistent volume
@@ -247,7 +247,7 @@ online snapshots, offline directory copies, isolated restore validation and roll
 Use a fresh restore directory so an old WAL/SHM cannot attach to the snapshot.
 
 **v0.2.0 databases use schema 2; v0.3.0/v0.3.1/v0.3.2 and withdrawn
-v0.3.3 use schema 5; v0.4.0 through v0.4.3 use schema 7.**
+v0.3.3 use schema 5; v0.4.0 through v0.4.4 use schema 7.**
 Intermediate untagged lifecycle builds used schema 6. There is no in-place
 migration between these tokens. Before testing a different token, account for
 retained work in every state, keep the old binary/database pair and a consistent
@@ -284,43 +284,46 @@ cross-process ownership.
 
 ## Verify the published release
 
-Use a supported current Go toolchain to install the exact published broker and
-MCP commands together:
+Confirm that v0.4.4 is published on
+[Releases](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4), then use a
+supported current Go toolchain to install the exact published broker and MCP
+commands together:
 
 ```sh
-go install github.com/mqlitehq/mqlite/cmd/mqlite@v0.4.3 github.com/mqlitehq/mqlite/cmd/mqlite-mcp@v0.4.3
+go install github.com/mqlitehq/mqlite/cmd/mqlite@v0.4.4 github.com/mqlitehq/mqlite/cmd/mqlite-mcp@v0.4.4
 mqlite version
-go list -m -json github.com/mqlitehq/mqlite@v0.4.3
+go list -m -json github.com/mqlitehq/mqlite@v0.4.4
 ```
 
 Use the installed binaries from `GOBIN`, or `$(go env GOPATH)/bin` when `GOBIN`
-is unset. `mqlite version` must report `0.4.3`. MCP clients check
+is unset. `mqlite version` must report `0.4.4`. MCP clients check
 `initialize.serverInfo.version`; `mqlite-mcp` has no `--version` flag.
 The Go 1.21 source floor is independent of the supported toolchain used to build
 production binaries.
 
 For prebuilt binaries, download the OS/architecture archive and `checksums.txt`
-from the [v0.4.3 release](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.3).
+from the [v0.4.4 release](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4).
 Verify the archive's SHA256 against its matching named entry before extracting
 and running the binary. The standalone client uses its own
-[v0.1.2 release](https://github.com/mqlitehq/mqlite-go/releases/tag/v0.1.2) and
+[v0.1.3 release](https://github.com/mqlitehq/mqlite-go/releases/tag/v0.1.3) and
 `SHA256SUMS`; it is a separate module and executable.
 
-The published dual-platform image index is pinned by this digest:
+Pull the published dual-platform image index by the exact digest recorded on
+the v0.4.4 release page (or resolve and pin the index digest of
+`ghcr.io/mqlitehq/mqlite:0.4.4`):
 
 ```sh
-docker pull ghcr.io/mqlitehq/mqlite:0.4.3@sha256:5b142d101a41406c587729a8c235a35ff45f817e95f3c569544a11d4d0963cdc
-docker run --rm ghcr.io/mqlitehq/mqlite:0.4.3@sha256:5b142d101a41406c587729a8c235a35ff45f817e95f3c569544a11d4d0963cdc version
+docker pull ghcr.io/mqlitehq/mqlite:0.4.4@sha256:<published-index-digest>
+docker run --rm ghcr.io/mqlitehq/mqlite:0.4.4@sha256:<published-index-digest> version
 ```
 
-The image command must report `0.4.3`. Record the digest with the deployment;
+The image command must report `0.4.4`. Record the digest with the deployment;
 a mutable `latest` tag is not a fixed deployment identity.
 
-The release notes disclose the maintainer-approved bounded qualification:
-complete regression/CI and integration, a 60-minute local workload and a
-30-minute direct-engine Turso workload. The planned 24/48-hour acceptance and
-eight spaced Turso windows were not completed. Installation and health checks
-do not replace sustained-load qualification for an application's workload.
+Consult the [v0.4.4 release notes](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
+for the completed qualification record and verification boundaries. Installation
+and health checks do not replace sustained-load qualification for an
+application's workload.
 
 ## Verify any deploy
 

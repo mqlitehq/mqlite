@@ -1824,8 +1824,8 @@ func TestReleaseDocsPinLatestDatedRelease(t *testing.T) {
 // from Markdown. Review both files together before updating these hashes (MQLITE-110).
 func TestConceptsCompanionReview(t *testing.T) {
 	want := map[string]string{
-		"concepts.md":   "917a0e6567c6290819646fcaed1bf0bf51279af0539f46e64cf51f569bd87a1d",
-		"concepts.html": "94db149127870ac1134e6eaa6aab3b458bd382eb6a357a9c78d564f26dd9b4ea",
+		"concepts.md":   "4a1ada8d7c125d86258e4e7d23a2f6da0183ce13a618cc185d1cbb0c78c19238",
+		"concepts.html": "17c1ad33a2e6a47b59a781d5a465b17ef4adfd6b424721d791be67170afb8a53",
 	}
 	for name, digest := range want {
 		t.Run(name, func(t *testing.T) {

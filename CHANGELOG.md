@@ -12,11 +12,12 @@ upgrade notes before replacing a broker.
 
 ## Unreleased
 
-## v0.4.4 — Unreleased
+## v0.4.4 — 2026-12-20
 
-Release candidate in progress on `main` (not yet tagged or published; the
-current published release remains `v0.4.3`). Preserves schema token `7` and
-default port `6754`.
+Release target on `main`. Confirm the tag, checksums, container digest, and
+completed qualification record on
+[GitHub Releases](https://github.com/mqlitehq/mqlite/releases/tag/v0.4.4)
+before deploying. Preserves schema token `7` and default port `6754`.
 
 ### Build and operational tooling
 

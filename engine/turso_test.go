@@ -2759,11 +2759,11 @@ func (r *tursoSoakRunner) call(fn func(context.Context) error) error {
 	return fn(ctx)
 }
 
-// tursoSoakAdmission bounds every harness-originated database call. Limiting the
-// harness to one call keeps foreground demand below the remote pool's
-// four-connection limit while all four logical lanes remain active, providing
-// headroom for background maintenance. Background workers do not use this gate,
-// and it does not reserve the Turso primary's serialized write lock.
+// tursoSoakAdmission bounds concurrent calls through tursoSoakRunner.call.
+// The lanes, Stats queries and settlement receipt counts share the same
+// tursoSoakMaxInFlight slots. Background workers bypass this gate but use
+// the same pool. The gate reserves neither a connection for maintenance
+// nor the Turso primary's write lock.
 type tursoSoakAdmission struct {
 	slots chan struct{}
 }
