@@ -136,7 +136,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@v10
         with:
           # v2.13.1 cannot decode the Go 1.27.2 export format used by stable.
           # Keep the analyzer current without reducing the stable test matrix.
